@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>十二、多 Agent 系统</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>十二、多 Agent 系统</h1>
+
+<h3>12.1 任务类型</h3>
+<table><tr><th>类型</th><th>说明</th></tr>
+<tr><td><code>LocalAgentTask</code></td><td>本地后台 Agent 进程</td></tr>
+<tr><td><code>InProcessTeammateTask</code></td><td>同进程内 teammate（共享内存）</td></tr>
+<tr><td><code>RemoteAgentTask</code></td><td>远程 Agent</td></tr>
+<tr><td><code>LocalMainSessionTask</code></td><td>主会话后台化</td></tr></table>
+
+<h3>12.2 任务生命周期</h3>
+<ul>
+<li>任务状态在 AppState 中跟踪</li>
+<li>输出持久化到 per-task 文件，通过 offset 增量读取</li>
+<li>完成通过 XML 标签通知和 SDK 事件传递</li>
+<li>每个子 Agent 有独立的 sidechain transcript</li>
+</ul>
+
+<h3>12.3 Coordinator 模式</h3>
+<p>feature gate <code>COORDINATOR_MODE</code> 开启时：</p>
+<ul>
+<li>定义严格的委派语义</li>
+<li>Worker prompt 治理</li>
+<li>任务状态追踪</li>
+</ul>
+
+<h3>12.4 并行控制</h3>
+<ul>
+<li>工具级并行由 <code>isConcurrencySafe</code> 和动态分区控制</li>
+<li>流式执行器允许安全工具并发，同时保持确定性输出顺序</li>
+<li>同级取消逻辑防止单路径失败后的长尾等待</li>
+</ul>
+
+<h3>多 Agent 架构图</h3>
+<pre class="mermaid">
+flowchart TB
+    MAIN["主 Agent\n（query.ts）"] --> AT["Agent 工具调用"]
+    AT --> LT["LocalAgentTask\n（后台进程）"]
+    AT --> IPT["InProcessTeammateTask\n（同进程）"]
+    AT --> RT["RemoteAgentTask\n（远程）"]
+    LT --> SC1["独立 Sidechain 记录"]
+    IPT --> SC2["独立 Sidechain 记录"]
+    RT --> SC3["独立 Sidechain 记录"]
+    SC1 --> RES["XML 标签 + SDK 事件\n返回结果"]
+    SC2 --> RES
+    SC3 --> RES
+    RES --> MAIN
+    style MAIN fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style LT fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style IPT fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style RT fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style RES fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+</pre>
+<div class="note">
+<strong>委派与返回</strong>：主 Agent（query.ts）通过 Agent 工具调用创建子任务，每个子 Agent 运行在独立的 sidechain 中，有自己的 transcript 记录。子 Agent 完成后通过 XML 标签和 SDK 事件将结果返回主 Agent，主 Agent 将结果合入自己的消息历史继续循环。<br><br>
+<strong>四种任务类型适用不同场景</strong>：<code>LocalAgentTask</code> 是独立进程，隔离性最好但开销最大；<code>InProcessTeammateTask</code> 同进程共享内存，开销最低，适合轻量级并行；<code>RemoteAgentTask</code> 跨网络通信，用于分布式场景；<code>LocalMainSessionTask</code> 将主会话后台化，让前台可以做其他事。<br><br>
+<strong>Coordinator 模式</strong>（<code>COORDINATOR_MODE</code> gate）提供更严格的委派语义——Worker prompt 治理、任务状态追踪。并行控制由 <code>isConcurrencySafe</code> + 动态分区实现，同级取消逻辑（<code>siblingAbortController</code>）防止单个子 Agent 失败后其他 Agent 长尾等待。
+</div>
+
+<div class="nav-link">
+  <a href="ch11.html">&larr; 上一章：MCP 集成</a>
+  <a href="ch13.html">下一章：Skill 系统 &rarr;</a>
+</div>
+
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'dark',themeVariables:{darkMode:true,background:'#161b22',primaryColor:'#1f3a5f',primaryTextColor:'#e6edf3',primaryBorderColor:'#58a6ff',lineColor:'#58a6ff',secondaryColor:'#3b2e1a',tertiaryColor:'#2a1f3a',fontFamily:'-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,Helvetica,Arial,sans-serif',fontSize:'14px'},flowchart:{curve:'basis',useMaxWidth:true,htmlLabels:true,padding:15}});
+</script>
+</body>
+</html>

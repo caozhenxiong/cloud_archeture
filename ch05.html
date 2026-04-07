@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>五、工具系统</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>五、工具系统</h1>
+
+<h3>5.1 工具注册</h3>
+<p><code>getAllBaseTools()</code> 是唯一的工具注册表：</p>
+<pre><code>getTools()
+  → getAllBaseTools()          // 所有基础工具（feature gate 控制可见性）
+  → filterToolsByDenyRules()  // 第 1 阶段权限过滤（deny 规则）
+  → isEnabled() 检查          // 运行时启用检查
+  → assembleToolPool()        // 与 MCP 工具合并
+      ├── 按名称去重（内置优先）
+      └── 按名称排序（保持 prompt cache 稳定）</code></pre>
+
+<h3>5.2 工具接口（Tool 契约）</h3>
+<pre><code>Tool = {
+  name: string
+  aliases?: string[]                    // 向后兼容
+
+  // 执行
+  call(args, context, canUseTool, parentMessage, onProgress) → ToolResult
+
+  // 元数据
+  inputSchema: ZodType                  // 参数验证（Zod schema）
+  prompt(): string                      // 注入系统提示的描述文本
+  description(): string                 // 动态描述
+
+  // 权限 &amp; 安全
+  validateInput?(input, context)        // 值校验
+  checkPermissions(input, context)      // 权限决定
+  isConcurrencySafe(input): boolean     // 能否并行（默认 false，保守）
+  isReadOnly(input): boolean            // 是否只读（默认 false）
+  isDestructive?(input): boolean        // 是否不可逆（默认 false）
+
+  // 渲染
+  renderToolUseMessage(input)           // 调用时的 UI 展示
+  renderToolResultMessage(output)       // 结果的 UI 展示
+
+  // 其他
+  isEnabled(): boolean                  // 运行时启用检查
+  interruptBehavior?(): 'cancel' | 'block'
+  searchHint?: string                   // ToolSearch 关键字
+}</code></pre>
+
+<h3>5.3 工具执行三层架构</h3>
+
+<h4>Layer 1: 批处理分区 (<code>toolOrchestration.ts</code>)</h4>
+<pre><code>function partitionToolCalls(toolUseMessages, context) {
+  // 按 isConcurrencySafe 分区：
+  // - 安全（读操作）→ 并发批次（最多 10 个，可配置）
+  // - 不安全（写操作）→ 串行批次
+}
+
+// 并发批次内的 context modifier 排队，批次结束后按顺序应用
+// 串行批次内的 context modifier 实时应用</code></pre>
+
+<h4>Layer 2: 流式调度 (<code>StreamingToolExecutor.ts</code>)</h4>
+<pre><code>状态机：queued → executing → completed → yielded
+
+addTool(block, message)    // 模型流式输出 tool_use block 时调用
+  → 检查 canExecuteTool()
+     ├── 当前工具 concurrencySafe + 所有执行中的也 safe → 立即启动
+     └── 否则 → 排队等待
+
+getCompletedResults()      // 主循环轮询已完成的结果
+getRemainingResults()      // 流结束后获取所有剩余结果</code></pre>
+<p>关键特性：</p>
+<ul>
+<li>错误级联：<code>siblingAbortController</code> 用于 Bash 错误时停止同级子进程</li>
+<li>用户中断：支持 <code>cancel</code>（立即取消）和 <code>block</code>（等待当前完成）</li>
+<li>进度缓冲：<code>pendingProgress</code> 消息缓冲到可以安全输出时才 yield</li>
+</ul>
+
+<h4>Layer 3: 权限 + 实际调用 (<code>toolExecution.ts</code>)</h4>
+<pre><code>runToolUse()
+  ├── 查找工具定义（含别名降级）
+  ├── 检查中止状态
+  └── streamedCheckPermissionsAndCallTool()
+       ├── 输入验证（Zod schema）
+       ├── validateInput()（工具特定验证）
+       ├── PreToolUse hooks
+       ├── 5 阶段权限检查（见权限系统章节）
+       ├── tool.checkPermissions()（工具自定义权限）
+       ├── tool.call()（实际执行）
+       ├── PostToolUse hooks
+       └── 收集 + 结构化结果</code></pre>
+
+<h3>三层架构流程图</h3>
+<pre class="mermaid">
+flowchart TB
+    subgraph "第 1 层: 编排 (toolOrchestration.ts)"
+        O1["partitionToolCalls()"] --> O2{"并发安全?"}
+        O2 -->|"全部安全（读操作）"| O3["并发批次（最多 10 个）"]
+        O2 -->|"有不安全的（写操作）"| O4["串行批次"]
+    end
+    subgraph "第 2 层: 流式执行器 (StreamingToolExecutor.ts)"
+        SE1["addTool()"] --> SE2{"canExecuteTool()?"}
+        SE2 -->|"安全"| SE3["立即执行"]
+        SE2 -->|"否则"| SE4["排队等待"]
+        SE3 --> SE5["状态: 排队→执行中→完成→已产出"]
+        SE4 --> SE5
+    end
+    subgraph "第 3 层: 执行 (toolExecution.ts)"
+        E1["查找工具"] --> E2["Zod 验证"] --> E3["PreToolUse 钩子"]
+        E3 --> E4["5 阶段权限检查"] --> E5["tool.call()"]
+        E5 --> E6["PostToolUse 钩子"] --> E7["结构化结果"]
+    end
+    O3 --> SE1
+    O4 --> SE1
+    SE5 --> E1
+    style O1 fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style SE1 fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style E1 fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+</pre>
+<div class="note">
+<strong>三层职责分离</strong>：第 1 层（编排）决定"哪些工具可以同时跑"——通过 <code>isConcurrencySafe</code> 把工具调用分为并发批次和串行批次，并发批次最多 10 个。第 2 层（流式执行器）决定"什么时候开始跑"——模型流式输出时 tool_use block 一出现就检查能否立即执行，安全工具立即启动，否则排队。第 3 层（执行）决定"允不允许跑"——Zod 参数验证 → PreToolUse 钩子 → 5 阶段权限检查 → 实际调用 → PostToolUse 钩子。<br><br>
+<strong>关键设计细节</strong>：并发批次内的 context modifier 排队到批次结束后按序应用（保证一致性），串行批次内的 context modifier 实时应用。<code>siblingAbortController</code> 实现错误级联——Bash 出错时自动停止同级子进程。用户中断支持两种模式：<code>cancel</code>（立即取消）和 <code>block</code>（等当前工具完成）。
+</div>
+
+<div class="nav-link">
+  <a href="ch04.html">&larr; 上一章：会话运行时</a>
+  <a href="ch06.html">下一章：权限系统 &rarr;</a>
+</div>
+
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'dark',themeVariables:{darkMode:true,background:'#161b22',primaryColor:'#1f3a5f',primaryTextColor:'#e6edf3',primaryBorderColor:'#58a6ff',lineColor:'#58a6ff',secondaryColor:'#3b2e1a',tertiaryColor:'#2a1f3a',fontFamily:'-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,Helvetica,Arial,sans-serif',fontSize:'14px'},flowchart:{curve:'basis',useMaxWidth:true,htmlLabels:true,padding:15}});
+</script>
+</body>
+</html>

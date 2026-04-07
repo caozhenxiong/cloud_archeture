@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>一、总体架构</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>一、总体架构</h1>
+<blockquote>基于从 npm 包 source map 中提取的 TypeScript 源码分析。这是 Anthropic 实际发布的源代码，通过 <code>cli.js.map</code> 提取还原。</blockquote>
+
+<p>Claude Code 是一个<strong>终端 AI Agent 运行时</strong>，不是简单的 CLI 包装器。它由 6 层组成：</p>
+
+<pre class="mermaid">
+flowchart TB
+    U["用户 / SDK / 远程客户端"] --> CLI["第 1 层: CLI 入口分发\n(entrypoints/cli.tsx)"]
+    CLI -->|"快速路径"| FP["--version / daemon / bridge\n/ 模板 / 后台会话"]
+    CLI -->|"默认路径"| INIT["第 2 层: 初始化\n(init.ts + main.tsx)"]
+    INIT --> L3["第 3 层: 会话运行时\n(QueryEngine.ts)"]
+    L3 --> L4["第 4 层: Agent 循环\n(query.ts)"]
+    L4 --> L5A["第 5a 层: 原生工具\n(Bash / 文件 / Web / Agent)"]
+    L4 --> L5B["第 5b 层: MCP 工具\n(stdio / sse / http / ws)"]
+    L4 --> L5C["第 5c 层: Skill 与插件"]
+    L4 --> L6A["第 6a 层: 状态\n(AppState + bootstrap/state)"]
+    L4 --> L6B["第 6b 层: 会话\n(JSONL 会话记录)"]
+    L4 --> L6C["第 6c 层: 记忆\n(memdir/*.md)"]
+    style CLI fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style INIT fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style L3 fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style L4 fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style L5A fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style L5B fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style L5C fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style L6A fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+    style L6B fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+    style L6C fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+    style FP fill:#30363d,stroke:#8b949e,color:#8b949e
+</pre>
+
+<h3>架构详细版 — 第 1/2 层：入口与初始化</h3>
+<pre class="mermaid">
+flowchart TB
+    U["User / SDK / Remote Client"] --> CLI["entrypoints/cli.tsx"]
+    CLI -->|"--version"| FP1["输出版本号\n零 import，立即退出"]
+    CLI -->|"daemon / bridge\nbg / templates"| FP2["延迟 import\n专用模块"]
+    CLI -->|"默认路径"| INIT["entrypoints/init.ts\n（memoized 一次性初始化）"]
+    INIT --> CFG["Config + Settings Loader"]
+    INIT --> TRUST["Trust &amp; Safety bootstrap"]
+    INIT --> NET["Proxy / mTLS / CA\nAPI preconnect"]
+    INIT --> TELE["Telemetry / Gates init"]
+    CFG --> MAIN["main.tsx 主编排"]
+    TRUST --> MAIN
+    NET --> MAIN
+    TELE --> MAIN
+    MAIN --> MODE{"执行模式"}
+    MODE --> I["Interactive TUI\n终端交互"]
+    MODE --> H["Headless SDK\n无界面 stream-json"]
+    MODE --> R["Remote / Bridge\n远程连接"]
+    MAIN --> SKILLS["skills/loadSkillsDir.ts\n+ bundled skills"]
+    MAIN --> PLUGINS["plugin loader\n+ builtin plugins"]
+    MAIN --> BRIDGE["bridge/remoteBridgeCore.ts"]
+    MAIN --> REMOTE_M["remote/RemoteSessionManager.ts"]
+    style U fill:#30363d,stroke:#8b949e,color:#e6edf3
+    style CLI fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style INIT fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style MAIN fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style MODE fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style FP1 fill:#30363d,stroke:#8b949e,color:#8b949e
+    style FP2 fill:#30363d,stroke:#8b949e,color:#8b949e
+    style I fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style H fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style R fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+</pre>
+<div class="note">
+<strong>数据流</strong>：用户请求从三种入口（CLI / SDK / 远程客户端）进入 <code>cli.tsx</code>，通过快速路由分发——<code>--version</code> 等轻量命令零 import 直接退出，daemon/bridge 等走专用延迟加载路径，默认路径进入 <code>init.ts</code> 一次性初始化。<br><br>
+<strong>初始化顺序有严格依赖</strong>：CA 证书必须在任何 TLS 连接之前加载，遥测分两阶段（信任前 eager init + 信任后完整 OpenTelemetry），OAuth/IDE/Git 检测异步执行不阻塞主流程，mTLS 和 API 预连接与后续处理时间重叠以隐藏延迟。<br><br>
+<strong>main.tsx</strong> 完成版本迁移和 Settings 加载后，根据参数选择执行模式。三种模式最终都汇聚到 <code>cli/print.ts</code> → <code>QueryEngine</code>。同时 main.tsx 还负责加载 Skill、插件、Bridge 和远程会话管理器。
+</div>
+
+<h3>架构详细版 — 第 3/4 层：核心运行时与工具系统</h3>
+<pre class="mermaid">
+flowchart TB
+    PRINT["cli/print.ts\n（TUI / Headless / Remote 汇聚）"] --> QE["QueryEngine.ts\n会话运行时"]
+    QE --> QL["query.ts Agent 循环\n（while true 状态机）"]
+    QL --> API["Anthropic API client\nretry + compact + streaming"]
+    QL --> ORCH["toolOrchestration.ts\n批处理分区"]
+    QL --> SEXE["StreamingToolExecutor.ts\n流式工具执行"]
+    ORCH --> TOOLS["tools.ts 注册表\n（内置 + MCP 合并去重）"]
+    SEXE --> TOOLS
+    TOOLS --> CORE["Bash / Read / Edit / Write\nGlob / Grep / WebFetch"]
+    TOOLS --> AGENT_T["Agent / Plan / Todo\nNotebookEdit"]
+    TOOLS --> GATED["Feature-gated tools\nMonitor / WebBrowser / ..."]
+    QL --> PERM["permissions/*\npolicy + classifier"]
+    PERM --> SANDBOX["sandbox-adapter.ts\n文件/网络/Socket 沙箱"]
+    PERM --> YOLO["YOLO 分类器\n自动拒绝危险命令"]
+    PERM --> TRANS["Transcript 分类器\n根据历史决定"]
+    style QE fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style QL fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style TOOLS fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style PERM fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style SANDBOX fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style API fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style ORCH fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style SEXE fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+</pre>
+<div class="note">
+<strong>核心链路</strong>：三种执行模式汇聚到 <code>cli/print.ts</code>，再创建 <code>QueryEngine</code>（按对话实例化），QueryEngine 驱动 <code>query.ts</code> 的 Agent 循环——这是整个系统的心脏，一个 <code>while(true)</code> 异步生成器状态机。<br><br>
+<strong>每轮循环</strong>：上下文压缩预处理 → 构建系统提示 → 调用 Anthropic API（流式） → 流式工具执行 → 停止钩子 → 状态转移决策（7 种 continue 路径或终止）。<br><br>
+<strong>工具执行是三层架构</strong>：<code>toolOrchestration.ts</code> 按 <code>isConcurrencySafe</code> 把工具调用分为并发批次（读操作，最多 10 个）和串行批次（写操作）；<code>StreamingToolExecutor</code> 在模型还在输出时就开始执行安全工具，不等完整响应；最后 <code>toolExecution.ts</code> 做 Zod 验证 + 5 阶段权限检查 + 实际调用。<br><br>
+<strong>权限纵深防御</strong>：规则策略（8 级优先级来源）+ YOLO 分类器（自动拒绝危险命令）+ Transcript 分类器（根据对话历史决定）+ 沙箱（文件/网络/Socket 级别隔离），四层叠加。
+</div>
+
+<h3>架构详细版 — 第 5/6 层：集成扩展与持久化</h3>
+<pre class="mermaid">
+flowchart TB
+    subgraph MCP_G["MCP 集成"]
+        MCP_C["services/mcp/client.ts"] --> MCP_TR["传输层\nstdio / sse / http / ws"]
+        MCP_C --> MCP_AUTH["认证\nOAuth + XAA + auth.ts"]
+        MCP_C --> MCP_TOOL["工具类型\nMCPTool / ListResources\nReadResource / McpSkill"]
+    end
+    subgraph TASK_G["多 Agent 任务"]
+        TASKS["tasks/* framework"] --> LA["LocalAgentTask\n本地后台进程"]
+        TASKS --> IPT["InProcessTeammateTask\n同进程共享内存"]
+        TASKS --> RA["RemoteAgentTask\n远程 Agent"]
+        TASKS --> LMS["LocalMainSessionTask\n主会话后台化"]
+    end
+    subgraph PERSIST_G["持久化"]
+        STORE["state/store.ts\n+ AppStateStore.ts\n（响应式双层架构）"]
+        SESSION["sessionStorage.ts\nJSONL 逐行写入\nparentUuid 消息链"]
+        MEM["memdir/* 记忆系统\nMEMORY.md 索引\n+ sideQuery 语义召回"]
+        HISTORY["history.jsonl\n全局命令历史"]
+        COST["cost-tracker.ts\n按会话按模型计费"]
+    end
+    style MCP_G fill:#0d1117,stroke:#d2a8ff,color:#d2a8ff
+    style TASK_G fill:#0d1117,stroke:#d2a8ff,color:#d2a8ff
+    style PERSIST_G fill:#0d1117,stroke:#f0883e,color:#f0883e
+    style MCP_C fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+    style TASKS fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+    style STORE fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style MEM fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style SESSION fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+</pre>
+<div class="note">
+<strong>MCP 集成</strong>：通过 <code>services/mcp/client.ts</code> 管理与外部 MCP Server 的连接，支持 stdio（本地子进程，最常用）、sse、http、ws 四种传输方式。认证由 88KB 的 <code>auth.ts</code> 处理，支持 OAuth 刷新、XAA 跨应用访问和 token 生命周期管理。MCP 发现的工具与内置工具合并（内置优先，按名称去重排序）。<br><br>
+<strong>多 Agent 系统</strong>：支持四种任务类型——<code>LocalAgentTask</code>（独立后台进程）、<code>InProcessTeammateTask</code>（同进程共享内存，开销最低）、<code>RemoteAgentTask</code>（远程通信）、<code>LocalMainSessionTask</code>（主会话后台化）。每个子 Agent 有独立的 sidechain transcript，结果通过 XML 标签 + SDK 事件返回主 Agent。<br><br>
+<strong>持久化是双层架构</strong>：运行时状态分为全局单例 <code>bootstrap/state.ts</code>（100+ getter，不可变路径/认证/Feature Latch）和响应式 <code>AppStateStore</code>（DeepImmutable，onChange 同步到 CCR）。会话记录以 JSONL 格式逐行写入，用 <code>parentUuid</code> 链接消息链，<code>/resume</code> 可恢复。记忆系统使用 YAML frontmatter 的 Markdown 文件，两条读取路径：MEMORY.md 索引始终注入 system prompt + sideQuery（Sonnet）按语义召回最多 5 个相关记忆文件。
+</div>
+
+<h4>入口层</h4>
+<table><tr><th>模块</th><th>文件</th><th>说明</th></tr>
+<tr><td>CLI 入口</td><td><code>entrypoints/cli.tsx</code></td><td>快速路由分发：<code>--version</code> 零 import 退出；daemon/bridge/模板走专用路径；默认路径延迟 import main.tsx</td></tr>
+<tr><td>初始化</td><td><code>entrypoints/init.ts</code></td><td>memoized 一次性初始化：配置校验 → CA 证书 → 遥测 → OAuth/IDE/Git 异步检测 → mTLS + API 预连接</td></tr>
+<tr><td>主编排</td><td><code>main.tsx</code></td><td>版本迁移、Settings 加载、入口点分类（MCP / action / sdk-cli / cli），首次渲染后延迟预取</td></tr></table>
+
+<h4>执行模式</h4>
+<table><tr><th>模式</th><th>说明</th></tr>
+<tr><td>Interactive TUI</td><td>终端交互界面，基于 Ink（React for CLI）渲染，通过 <code>cli/print.ts</code> 驱动 QueryEngine</td></tr>
+<tr><td>Headless / SDK</td><td>无界面模式，输出 stream-json 格式，供 SDK 集成使用</td></tr>
+<tr><td>Remote / Bridge</td><td>远程连接模式，通过 <code>remoteBridgeCore.ts</code> 和 <code>RemoteSessionManager.ts</code> 管理远程会话</td></tr></table>
+
+<h4>核心运行时</h4>
+<table><tr><th>模块</th><th>文件</th><th>说明</th></tr>
+<tr><td>会话引擎</td><td><code>QueryEngine.ts</code></td><td>按对话创建实例，构建系统提示、维护跨 turn 状态、累积 usage/cost</td></tr>
+<tr><td>Agent 循环</td><td><code>query.ts</code></td><td><strong>核心状态机</strong>：while(true) 异步生成器，每轮执行上下文压缩 → API 调用 → 流式工具执行 → 停止钩子 → 状态转移</td></tr>
+<tr><td>API 客户端</td><td><code>claude.ts</code></td><td>Anthropic SDK 流式调用，消息规范化，MCP schema 内联，重试 + compact 策略</td></tr></table>
+
+<h4>工具与权限</h4>
+<table><tr><th>模块</th><th>文件</th><th>说明</th></tr>
+<tr><td>工具编排</td><td><code>services/tools/toolOrchestration.ts</code></td><td>按 <code>isConcurrencySafe</code> 分区：安全工具并发（最多 10 个），不安全工具串行</td></tr>
+<tr><td>流式执行器</td><td><code>services/tools/StreamingToolExecutor.ts</code></td><td>模型流式输出时立即开始执行工具，状态机：queued → executing → completed → yielded</td></tr>
+<tr><td>工具注册表</td><td><code>tools.ts</code></td><td>所有基础工具注册 + MCP 工具合并，按名称去重排序保持 prompt cache 稳定</td></tr>
+<tr><td>权限策略</td><td><code>permissions/*</code></td><td>5 阶段权限检查：否决规则 → PreToolUse 钩子 → 许可决定 → 工具自检 → PostToolUse 钩子</td></tr>
+<tr><td>沙箱</td><td><code>utils/sandbox/sandbox-adapter.ts</code></td><td>文件系统读写白/黑名单、网络主机过滤、Unix Socket 允许列表，与权限系统构成纵深防御</td></tr></table>
+
+<h4>多 Agent 与任务</h4>
+<table><tr><th>模块</th><th>说明</th></tr>
+<tr><td><code>LocalAgentTask</code></td><td>本地后台 Agent 进程，独立 sidechain transcript</td></tr>
+<tr><td><code>InProcessTeammateTask</code></td><td>同进程 teammate，共享内存，最低开销</td></tr>
+<tr><td><code>RemoteAgentTask</code></td><td>远程 Agent，通过网络通信</td></tr></table>
+
+<h4>MCP 集成</h4>
+<table><tr><th>模块</th><th>文件</th><th>说明</th></tr>
+<tr><td>MCP 客户端</td><td><code>services/mcp/client.ts</code></td><td>管理与 MCP Server 的连接，支持 stdio/sse/http/ws 四种传输方式</td></tr>
+<tr><td>MCP 认证</td><td><code>auth.ts</code></td><td>88KB 认证模块：OAuth 刷新（ClaudeAuthProvider）、XAA 跨应用访问、token 生命周期管理</td></tr></table>
+
+<h4>扩展层</h4>
+<table><tr><th>模块</th><th>文件</th><th>说明</th></tr>
+<tr><td>Skill</td><td><code>skills/loadSkillsDir.ts</code></td><td>加载内置 bundled + 磁盘 <code>.claude/skills/</code> + 插件 + MCP prompt + 策略定义的 Skill</td></tr>
+<tr><td>插件</td><td>plugin loader</td><td>builtin plugins 加载器</td></tr>
+<tr><td>Bridge</td><td><code>bridge/remoteBridgeCore.ts</code></td><td>远程控制核心，支持 IDE 和远程客户端连接</td></tr>
+<tr><td>Remote</td><td><code>remote/RemoteSessionManager.ts</code></td><td>远程会话生命周期管理</td></tr></table>
+
+<h4>持久化层</h4>
+<table><tr><th>模块</th><th>文件</th><th>说明</th></tr>
+<tr><td>运行时状态</td><td><code>state/store.ts</code> + <code>AppStateStore.ts</code></td><td>双层架构：全局单例（100+ getter）+ DeepImmutable 响应式 Store</td></tr>
+<tr><td>会话记录</td><td><code>utils/sessionStorage.ts</code></td><td>JSONL 格式逐行持久化，<code>parentUuid</code> 链接消息链，<code>/resume</code> 可恢复</td></tr>
+<tr><td>记忆系统</td><td><code>memdir/*</code></td><td>YAML frontmatter 的 Markdown 文件，两条读取路径（始终加载 MEMORY.md + sideQuery 语义召回）</td></tr></table>
+
+<div class="nav-link">
+  <span></span>
+  <a href="ch02.html">下一章：启动流程 &rarr;</a>
+</div>
+
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'dark',themeVariables:{darkMode:true,background:'#161b22',primaryColor:'#1f3a5f',primaryTextColor:'#e6edf3',primaryBorderColor:'#58a6ff',lineColor:'#58a6ff',secondaryColor:'#3b2e1a',tertiaryColor:'#2a1f3a',fontFamily:'-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,Helvetica,Arial,sans-serif',fontSize:'14px'},flowchart:{curve:'basis',useMaxWidth:true,htmlLabels:true,padding:15},stateDiagram:{useMaxWidth:true}});
+</script>
+</body>
+</html>

@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>十九、代码读写机制</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>十九、代码读写机制：Edit / Write / Read 工具</h1>
+<p>这一章回答核心问题：<strong>Claude 说"我要修改这个文件"时，底层到底发生了什么？</strong></p>
+
+<h3>19.1 三个工具的定位</h3>
+<table><tr><th>工具</th><th>语义</th><th>文件</th><th>核心区别</th></tr>
+<tr><td><code>Read</code></td><td>读取文件内容</td><td><code>tools/ReadTool/</code></td><td>只读，支持 offset/limit 分段读取，支持图片/PDF</td></tr>
+<tr><td><code>Edit</code></td><td>精确替换文件片段</td><td><code>tools/FileEditTool/</code></td><td>old_string → new_string 局部替换，要求先 Read 过</td></tr>
+<tr><td><code>Write</code></td><td>完整写入/创建文件</td><td><code>tools/FileWriteTool/</code></td><td>整个文件内容覆盖，适用于新建或完全重写</td></tr></table>
+
+<h3>19.2 Edit 工具完整流程</h3>
+
+<pre class="mermaid">
+flowchart TB
+    INPUT["模型输出 tool_use:\n{file_path, old_string,\nnew_string, replace_all}"] --> EXPAND["expandPath()\n展开绝对路径"]
+    EXPAND --> MKDIR["创建父目录\n（如果不存在）"]
+    MKDIR --> BACKUP["fileHistoryTrackEdit()\n备份文件（如果启用）"]
+    BACKUP --> READ["readFileForEdit()\n读取文件内容 + 编码 + 行尾"]
+    READ --> STALE{"陈旧性检查\n文件修改时间\n> 上次读取时间？"}
+    STALE -->|"是"| ERROR["抛出 FILE_UNEXPECTEDLY_MODIFIED"]
+    STALE -->|"否"| FIND["findActualString()\n智能查找 old_string\n（处理引号规范化等）"]
+    FIND --> PATCH["getPatchForEdit()\n执行替换，生成补丁"]
+    PATCH --> WRITE["writeTextContent()\n原子写入磁盘\n保留原始编码和行尾"]
+    WRITE --> LSP["通知 LSP + VSCode\nlspManager.changeFile()\nnotifyVscodeFileUpdated()"]
+    LSP --> STATE["更新 readFileState\n内容 + 时间戳"]
+    STATE --> RESULT["返回 tool_result:\nThe file X has been\nupdated successfully."]
+    style INPUT fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+    style STALE fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style ERROR fill:#3a1a1a,stroke:#f85149,color:#e6edf3
+    style WRITE fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style RESULT fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+</pre>
+
+<h4>关键代码：字符串查找与替换</h4>
+<pre><code>// 1. 智能查找——处理直引号 ↔ 弯引号等差异
+const actualOldString =
+  findActualString(originalFileContents, old_string) || old_string
+
+// 2. 保留原始引号风格
+const actualNewString = preserveQuoteStyle(
+  old_string, actualOldString, new_string
+)
+
+// 3. 生成补丁并执行替换
+const { patch, updatedFile } = getPatchForEdit({
+  filePath: absoluteFilePath,
+  fileContents: originalFileContents,
+  oldString: actualOldString,
+  newString: actualNewString,
+  replaceAll: replace_all,  // false=替换第一个匹配, true=替换所有
+})</code></pre>
+
+<h4>关键代码：防并发修改</h4>
+<pre><code>// 每次 Read 时记录文件状态
+readFileState.set(path, {
+  content: fileContent,
+  timestamp: getFileModificationTime(path),
+})
+
+// 每次 Edit/Write 前检查
+const lastWriteTime = getFileModificationTime(absoluteFilePath)
+const lastRead = readFileState.get(absoluteFilePath)
+if (!lastRead || lastWriteTime &gt; lastRead.timestamp) {
+  // 文件在上次读取后被外部修改了，拒绝操作
+  throw new Error(FILE_UNEXPECTEDLY_MODIFIED_ERROR)
+}</code></pre>
+<div class="note">
+<strong>这就是为什么 Edit 要求先 Read</strong>：如果没有 Read 过文件，<code>readFileState</code> 中没有该文件的记录，Edit 会拒绝操作。这个机制防止了两个问题：(1) Claude 凭记忆编辑可能已经变化的文件；(2) 用户在 Claude 编辑期间手动修改了同一个文件。
+</div>
+
+<h3>19.3 Write 工具完整流程</h3>
+<pre class="mermaid">
+flowchart TB
+    INPUT["模型输出 tool_use:\n{file_path, content}"] --> EXPAND["expandPath()\n展开绝对路径"]
+    EXPAND --> SKILL["discoverSkillDirsForPaths()\n检查是否触发 Skill 发现"]
+    SKILL --> MKDIR["创建父目录"]
+    MKDIR --> BACKUP["备份（如果启用）"]
+    BACKUP --> EXIST{"文件已存在？"}
+    EXIST -->|"是"| STALE_CHK["陈旧性检查\n（同 Edit）"]
+    EXIST -->|"否"| WRITE_NEW["直接创建"]
+    STALE_CHK -->|"通过"| WRITE_OVER["覆盖写入\nwriteTextContent()"]
+    STALE_CHK -->|"失败"| ERROR["拒绝操作"]
+    WRITE_NEW --> LSP["通知 LSP + VSCode"]
+    WRITE_OVER --> LSP
+    LSP --> STATE["更新 readFileState"]
+    STATE --> RESULT_NEW["File created successfully"]
+    STATE --> RESULT_UP["File updated successfully"]
+    style INPUT fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+    style EXIST fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style ERROR fill:#3a1a1a,stroke:#f85149,color:#e6edf3
+    style WRITE_NEW fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style WRITE_OVER fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+</pre>
+<div class="note">
+<strong>Edit vs Write 的选择</strong>：Edit 是精确手术刀——只替换匹配的片段，保留其余内容不变，适合修改已有代码。Write 是完整覆盖——用新内容替换整个文件，适合创建新文件或完全重写。系统提示中明确指导模型：<em>"Prefer the Edit tool for modifying existing files — it only sends the diff. Only use Write to create new files or for complete rewrites."</em>
+</div>
+
+<h3>19.4 工具结果如何反馈给模型</h3>
+<p>Edit/Write 执行完毕后，返回的 <code>tool_result</code> 是<strong>简洁的文本确认</strong>，不包含文件内容：</p>
+<pre><code>// Edit 的 tool_result
+{
+  tool_use_id: "toolu_abc123",
+  type: "tool_result",
+  content: "The file /src/app.ts has been updated successfully."
+}
+
+// Write 创建新文件的 tool_result
+{
+  tool_use_id: "toolu_def456",
+  type: "tool_result",
+  content: "File created successfully at: /src/utils.ts"
+}
+
+// 如果用户在 UI 中手动修改了 Claude 的编辑建议
+{
+  tool_use_id: "toolu_ghi789",
+  type: "tool_result",
+  content: "The file /src/app.ts has been updated. The user modified
+            your proposed changes before accepting them."
+}</code></pre>
+<div class="note">
+<strong>为什么 tool_result 不返回文件内容？</strong> 文件内容可能很大（数千行），返回全文会浪费 token。模型已经知道自己写了什么（old_string → new_string），只需要确认操作成功即可。如果模型需要验证修改结果，可以再次调用 Read 工具。
+</div>
+
+<h3>19.5 文件状态追踪的完整生命周期</h3>
+<pre><code>readFileState: Map&lt;string, {
+  content: string,           // 文件内容（上次读取或写入时）
+  timestamp: number,         // 文件修改时间
+  offset?: number,           // 分段读取的偏移量
+  limit?: number,            // 分段读取的行数限制
+}&gt;
+
+时间线：
+  ① Read("/src/app.ts")
+     → 读取文件，记录 { content, timestamp: T1 }
+
+  ② Edit("/src/app.ts", old="foo", new="bar")
+     → 检查: getFileModificationTime() == T1? ✅
+     → 执行替换，写入磁盘
+     → 更新: { content: 新内容, timestamp: T2 }
+
+  ③ 用户手动编辑了 /src/app.ts（T3 > T2）
+
+  ④ Edit("/src/app.ts", old="bar", new="baz")
+     → 检查: getFileModificationTime() == T3 > T2 ❌
+     → 抛出 FILE_UNEXPECTEDLY_MODIFIED_ERROR
+     → 模型收到错误，需要重新 Read 再操作</code></pre>
+
+<h3>19.6 辅助机制</h3>
+<table><tr><th>机制</th><th>说明</th></tr>
+<tr><td>LSP 通知</td><td>每次文件修改后通知 LSP server（<code>lspManager.changeFile()</code> + <code>saveFile()</code>），让 IDE 的代码检查、自动补全实时更新</td></tr>
+<tr><td>VSCode 通知</td><td><code>notifyVscodeFileUpdated()</code> 通知 VSCode 刷新编辑器内容，用户在 IDE 中能立即看到变化</td></tr>
+<tr><td>文件历史备份</td><td><code>fileHistoryTrackEdit()</code> 在修改前备份原始内容，支持撤销</td></tr>
+<tr><td>Git diff 追踪</td><td>Edit 执行后自动获取 <code>fetchSingleFileGitDiff()</code>，用于 UI 展示和行数统计</td></tr>
+<tr><td>Skill 发现</td><td>写入 <code>.claude/skills/</code> 目录下的文件时，自动触发 Skill 重新扫描加载</td></tr>
+<tr><td>编码保留</td><td>读取时检测文件编码（UTF-8/GBK 等）和行尾（LF/CRLF），写入时保留原始格式</td></tr></table>
+
+<h3>19.7 从模型视角看一次代码修改</h3>
+<pre><code>// 模型内部的"思考"过程（简化）：
+
+1. 用户说："把 app.ts 里的 console.log 改成 logger.info"
+
+2. 模型决定先读取文件：
+   → tool_use: Read { file_path: "/src/app.ts" }
+   ← tool_result: "1→ import express...\n2→ ...\n15→   console.log('started')..."
+
+3. 模型看到内容，决定编辑：
+   → tool_use: Edit {
+       file_path: "/src/app.ts",
+       old_string: "console.log('started')",
+       new_string: "logger.info('started')"
+     }
+   ← tool_result: "The file /src/app.ts has been updated successfully."
+
+4. 如果 old_string 找不到（比如文件已变化）：
+   ← tool_result: "Error: old_string not found in file.
+      Either provide a larger string with more context or..."
+
+5. 模型收到错误，可能会重新 Read 文件再尝试</code></pre>
+
+<div class="nav-link">
+  <a href="ch18.html">&larr; 上一章：请求组装全链路</a>
+  <a href="ch20.html">下一章：长时运行 Harness 设计 &rarr;</a>
+</div>
+
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'dark',themeVariables:{darkMode:true,background:'#161b22',primaryColor:'#1f3a5f',primaryTextColor:'#e6edf3',primaryBorderColor:'#58a6ff',lineColor:'#58a6ff',secondaryColor:'#3b2e1a',tertiaryColor:'#2a1f3a',fontFamily:'-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,Helvetica,Arial,sans-serif',fontSize:'14px'},flowchart:{curve:'basis',useMaxWidth:true,htmlLabels:true,padding:15}});
+</script>
+</body>
+</html>

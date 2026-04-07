@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>十八、请求组装全链路</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>十八、请求组装全链路：对话 + 记忆 → API 请求</h1>
+<p>这一章回答核心问题：<strong>用户输入一句话后，Claude Code 怎么把对话历史、记忆、系统提示、工具结果拼成一个完整的 API 请求？</strong></p>
+
+<h3>18.1 请求组装全景</h3>
+<pre class="mermaid">
+flowchart TB
+    subgraph PREP["准备阶段（每轮循环开始）"]
+        COMPACT["上下文压缩\nsnip → microcompact\n→ contextCollapse → autocompact"]
+        MEM_PRE["异步记忆预取\nstartRelevantMemoryPrefetch()"]
+        COMPACT --> BUILD
+        MEM_PRE -.->|"异步完成后注入"| ATTACH
+    end
+    subgraph BUILD["系统提示构建"]
+        SP["getSystemPrompt()\n约 54KB：工具描述 + 上下文区段\n+ feature gate + MCP 内联"]
+        SC["getSystemContext()\nOS / 项目 / flags"]
+        MERGE["appendSystemContext()\n系统提示 + 系统上下文\n→ SystemPromptBlocks"]
+        SP --> MERGE
+        SC --> MERGE
+    end
+    subgraph MSG["消息数组构建"]
+        UC["getUserContext()\nCLAUDE.md / 环境变量 / Git"]
+        PREPEND["prependUserContext()\n作为第一条 meta 用户消息注入\n&lt;system-reminder&gt; 包装"]
+        HISTORY["mutableMessages\n完整对话历史\n（用户/助手/工具结果）"]
+        ATTACH["getAttachmentMessages()\n记忆附件 + 文件附件\n+ Skill 附件"]
+        UC --> PREPEND
+        PREPEND --> FINAL
+        HISTORY --> FINAL
+        ATTACH --> FINAL
+        FINAL["messagesForQuery\n完整消息数组"]
+    end
+    subgraph NORM["规范化 + 发送"]
+        N1["normalizeMessagesForAPI()\n重排附件 / 合并连续用户消息\n移除虚拟消息 / 规范化工具输入"]
+        N2["ensureToolResultPairing()\n确保 tool_use ↔ tool_result 配对"]
+        N3["stripExcessMediaItems()\n限制媒体项数量"]
+        API["anthropic.beta.messages.create()\nmodel + system + messages + tools"]
+        N1 --> N2 --> N3 --> API
+    end
+    BUILD --> MSG
+    FINAL --> N1
+    MERGE --> API
+    style COMPACT fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style MEM_PRE fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+    style SP fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style MERGE fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style FINAL fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style API fill:#3a1a1a,stroke:#f85149,color:#e6edf3
+</pre>
+<div class="note">
+<strong>一次 API 请求的完整构成</strong>：system（系统提示 + 系统上下文）、messages（用户上下文 + 对话历史 + 记忆附件 + 工具结果）、tools（内置 + MCP 工具列表）。三大部分分别组装，最终在 <code>anthropic.beta.messages.create()</code> 合并发送。
+</div>
+
+<h3>18.2 系统提示（system 参数）</h3>
+<p>系统提示由两部分合并：</p>
+<pre><code>// query.ts
+const fullSystemPrompt = asSystemPrompt(
+  appendSystemContext(systemPrompt, systemContext)
+)
+
+// appendSystemContext() 的实现（utils/api.ts）
+export function appendSystemContext(
+  systemPrompt: SystemPrompt,
+  context: { [k: string]: string },
+): string[] {
+  return [
+    ...systemPrompt,        // 54KB+：工具描述、上下文区段、feature gate
+    Object.entries(context)  // 系统上下文：OS、项目信息、flags
+      .map(([key, value]) =&gt; `${key}: ${value}`)
+      .join('\n'),
+  ].filter(Boolean)
+}</code></pre>
+<p>合并后通过 <code>splitSysPromptPrefix()</code> 拆成多个块，支持 API 端 prompt caching（1h TTL）。</p>
+
+<h3>18.3 用户上下文注入（CLAUDE.md 等）</h3>
+<p>用户上下文（CLAUDE.md 内容、环境变量、Git 状态）<strong>不是</strong>系统提示的一部分，而是作为<strong>第一条虚拟用户消息</strong>注入：</p>
+<pre><code>// prependUserContext()（utils/api.ts）
+return [
+  createUserMessage({
+    content: `&lt;system-reminder&gt;
+As you answer the user's questions, you can use the following context:
+# claudeMd
+${claudeMdContent}
+# currentDate
+Today's date is 2026-04-04.
+
+      IMPORTANT: this context may or may not be relevant to your tasks.
+&lt;/system-reminder&gt;`,
+    isMeta: true,  // 标记为虚拟消息，不持久化到 JSONL
+  }),
+  ...messages,      // 真正的对话历史跟在后面
+]</code></pre>
+<div class="note">
+<strong>为什么不放在系统提示里？</strong> 因为用户上下文每次可能变化（如 Git 状态、当前日期），放在 system 参数会导致 prompt cache 失效。作为第一条用户消息，系统提示的缓存前缀保持稳定。<code>isMeta: true</code> 标记让它不写入 JSONL 会话记录。
+</div>
+
+<h3>18.4 记忆的两条注入路径</h3>
+
+<h4>路径 1：MEMORY.md 索引 → 系统提示</h4>
+<p><code>MEMORY.md</code> 索引文件的内容直接嵌入系统提示（<code>getSystemPrompt()</code> 的一个区段），每次会话都加载，上限 200 行 / 25KB。这是静态路径。</p>
+
+<h4>路径 2：记忆文件 → 异步附件</h4>
+<pre><code>// query.ts —— 循环开始时启动异步预取
+using pendingMemoryPrefetch = startRelevantMemoryPrefetch(
+  state.messages,
+  state.toolUseContext,
+)
+
+// 预取流程：
+scanMemoryFiles()           // 扫描所有 .md，只读前 30 行 frontmatter
+  → formatMemoryManifest()  // 文件名 + description + type + timestamp
+  → sideQuery(Sonnet)       // "选出最相关的最多 5 个文件"，max_tokens: 256
+  → 读取选中文件全文
+
+// 预取完成后，通过附件系统注入
+for await (const attachment of getAttachmentMessages(...)) {
+  messagesForQuery.push(attachment)  // 作为用户消息注入
+}</code></pre>
+<div class="note">
+<strong>记忆注入是异步的</strong>：预取在循环开始时启动，与上下文压缩并行执行。如果预取在 API 调用前完成，记忆作为附件消息插入；如果没完成，本轮就不带记忆（不阻塞主流程）。sideQuery 用 Sonnet 模型做轻量语义匹配，只看 description 字段不看全文，单次开销约 256 token。
+</div>
+
+<h3>18.5 消息数组的最终结构</h3>
+<pre><code>// 发送给 API 的 messages 数组，从上到下排列：
+
+[0] User (meta)    ← prependUserContext(): CLAUDE.md + 环境 + Git
+[1] User (meta)    ← 记忆附件（sideQuery 选中的文件内容）
+[2] User           ← 用户第一条真实输入
+[3] Assistant       ← Claude 第一次回复（可能包含 tool_use blocks）
+[4] User           ← tool_result blocks（工具执行结果）
+[5] Assistant       ← Claude 第二次回复
+[6] User           ← tool_result blocks
+...                ← 重复，直到当前轮
+[N] User           ← 用户最新输入</code></pre>
+
+<h3>18.6 normalizeMessagesForAPI 规范化</h3>
+<p>API 发送前的最后一步处理：</p>
+<table><tr><th>步骤</th><th>做什么</th><th>为什么</th></tr>
+<tr><td>reorderAttachmentsForAPI</td><td>将附件消息冒泡到工具结果之前</td><td>确保 API 看到的消息顺序合理</td></tr>
+<tr><td>过滤虚拟消息</td><td>移除 <code>isVirtual</code> 标记的消息</td><td>内部消息不发给 API</td></tr>
+<tr><td>合并连续用户消息</td><td>多条相邻用户消息合并为一条</td><td>Bedrock 要求用户/助手严格交替</td></tr>
+<tr><td>normalizeToolInput</td><td>移除工具输入中的特殊字段（plan、caller 等）</td><td>API 不需要这些内部字段</td></tr>
+<tr><td>ensureToolResultPairing</td><td>确保每个 tool_use 有对应的 tool_result</td><td>API 要求配对完整</td></tr>
+<tr><td>stripExcessMediaItems</td><td>限制媒体项不超过 100 个</td><td>API 限制</td></tr></table>
+
+<h3>18.7 最终 API 调用</h3>
+<pre><code>anthropic.beta.messages.create({
+  model: "claude-opus-4-6",              // 规范化后的模型名
+  system: fullSystemPrompt,               // SystemPromptBlocks[]
+  messages: normalizedMessages,            // (UserMessage | AssistantMessage)[]
+  tools: allTools,                         // 内置 + MCP 工具 schema
+  max_tokens: maxOutputTokens,             // 8K 默认，可升级到 64K
+  stream: true,                            // 始终流式
+  // ... betas, thinking config 等
+})</code></pre>
+
+<h3>18.8 工具选择机制：谁决定用哪个工具？</h3>
+
+<p><strong>核心答案：大模型自己决定。Claude Code 不做工具选择，只负责执行。</strong></p>
+
+<h4>工具 schema 怎么发给模型</h4>
+<p>每次 API 请求的 <code>tools</code> 参数包含所有可用工具的 schema。每个工具通过 <code>toolToAPISchema()</code> 转换：</p>
+<pre><code>// utils/api.ts — toolToAPISchema()
+base = {
+  name: tool.name,                        // 如 "Edit", "Bash", "Read"
+  description: await tool.prompt({...}),  // 工具的详细描述文本
+  input_schema: zodToJsonSchema(tool.inputSchema),  // 参数定义（JSON Schema）
+}
+
+// 示例：Edit 工具发给模型的 schema 大概长这样
+{
+  "name": "Edit",
+  "description": "Performs exact string replacements in files.\n\nUsage:\n- You must use your Read tool at least once before editing...",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "file_path": { "type": "string", "description": "..." },
+      "old_string": { "type": "string", "description": "..." },
+      "new_string": { "type": "string", "description": "..." },
+      "replace_all": { "type": "boolean", "default": false }
+    },
+    "required": ["file_path", "old_string", "new_string"]
+  }
+}</code></pre>
+
+<h4>模型怎么"选择"工具</h4>
+<pre class="mermaid">
+flowchart LR
+    subgraph REQUEST["API 请求"]
+        SYS["system:\n系统提示 54KB+\n（含工具使用指导）"]
+        MSG["messages:\n对话历史"]
+        TOOLS["tools:\n所有工具 schema\n（name + description\n+ input_schema）"]
+    end
+    subgraph MODEL["Claude 大模型"]
+        THINK["模型推理：\n理解用户意图\n+ 看到工具列表\n+ 决定调用哪个"]
+    end
+    subgraph RESPONSE["API 响应（流式）"]
+        TEXT["text block:\n给用户的文字回复"]
+        TOOL_USE["tool_use block:\n{name: 'Edit',\ninput: {file_path: ...,\nold_string: ...,\nnew_string: ...}}"]
+    end
+    subgraph EXEC["Claude Code 执行"]
+        FIND["根据 name\n查找工具实例"]
+        PERM["5 阶段权限检查"]
+        CALL["tool.call(input)\n实际执行"]
+        RESULT["tool_result\n返回给模型"]
+    end
+    REQUEST --> MODEL
+    MODEL --> RESPONSE
+    TOOL_USE --> FIND --> PERM --> CALL --> RESULT
+    RESULT -->|"下一轮循环"| MODEL
+    style MODEL fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style TOOL_USE fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+    style CALL fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+</pre>
+
+<div class="note">
+<strong>模型在响应中输出 <code>tool_use</code> block</strong>：模型看到所有工具的名称、描述和参数 schema，根据用户意图自主决定调用哪个工具、传什么参数。这不是 Claude Code 的逻辑——是 Anthropic API 的原生能力（<a href="https://docs.anthropic.com/en/docs/build-with-claude/tool-use">Tool Use</a>）。<br><br>
+
+<strong>Claude Code 的角色</strong>：
+<ol>
+<li><strong>发送前</strong>：组装工具列表（<code>getTools()</code> → 过滤 → <code>toolToAPISchema()</code> → 发给 API）</li>
+<li><strong>收到后</strong>：解析模型返回的 <code>tool_use</code> block，根据 <code>name</code> 查找工具实例，做权限检查，执行 <code>tool.call(input)</code></li>
+<li><strong>执行后</strong>：把 <code>tool_result</code> 加入消息历史，进入下一轮循环让模型看到结果</li>
+</ol>
+
+<strong>系统提示中的工具使用指导</strong>：54KB 系统提示中有大量关于工具选择的指导文本（例如"Prefer Edit over Write for modifying existing files"、"Use Grep instead of running grep in Bash"），这些指导让模型做出更好的工具选择——但最终决定权在模型。<br><br>
+
+<strong>工具 schema 的缓存</strong>：<code>toolToAPISchema()</code> 的结果在会话级缓存（<code>toolSchemaCache</code>），避免 mid-session 的 feature gate 变化导致 schema 变动、进而破坏 prompt cache。工具按名称排序也是为了缓存稳定性。
+</div>
+
+<h4>一次完整的工具调用循环</h4>
+<pre><code>// 模型返回的响应（流式）
+{
+  "content": [
+    { "type": "text", "text": "我来帮你修改这个文件。" },
+    {
+      "type": "tool_use",
+      "id": "toolu_abc123",
+      "name": "Edit",            ← 模型自己选的工具
+      "input": {                  ← 模型自己填的参数
+        "file_path": "/src/app.ts",
+        "old_string": "console.log('started')",
+        "new_string": "logger.info('started')"
+      }
+    }
+  ]
+}
+
+// Claude Code 收到后：
+1. 从 tool_use block 提取 name="Edit"
+2. 在工具注册表中查找 Edit 工具实例
+3. 用 Zod schema 验证 input 参数
+4. 运行 5 阶段权限检查
+5. 调用 editTool.call(input) → 执行字符串替换
+6. 把 tool_result 加入消息：
+   { tool_use_id: "toolu_abc123",
+     content: "The file /src/app.ts has been updated successfully." }
+7. 进入下一轮循环 → 模型看到 tool_result → 决定是否继续</code></pre>
+
+<div class="nav-link">
+  <a href="ch17.html">&larr; 上一章：数据流全景</a>
+  <a href="ch19.html">下一章：代码读写机制 &rarr;</a>
+</div>
+
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'dark',themeVariables:{darkMode:true,background:'#161b22',primaryColor:'#1f3a5f',primaryTextColor:'#e6edf3',primaryBorderColor:'#58a6ff',lineColor:'#58a6ff',secondaryColor:'#3b2e1a',tertiaryColor:'#2a1f3a',fontFamily:'-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,Helvetica,Arial,sans-serif',fontSize:'14px'},flowchart:{curve:'basis',useMaxWidth:true,htmlLabels:true,padding:15}});
+</script>
+</body>
+</html>

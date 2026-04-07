@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>十七、数据流全景</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>十七、数据流全景</h1>
+
+<pre class="mermaid">
+flowchart TB
+    INPUT["用户输入"] --> QC["fetchSystemPromptParts()"]
+    QC --> SP["系统提示"]
+    QC --> UC["用户上下文"]
+    QC --> SC["系统上下文"]
+    INPUT --> MEM["异步记忆召回\n（Sonnet sideQuery）"]
+    SP --> API["claude.ts query()"]
+    UC --> API
+    SC --> API
+    MEM -.->|"选中记忆\n作为 attachment"| API
+    API --> NORM["消息规范化"]
+    NORM --> SDK["Anthropic SDK（流式）"]
+    SDK --> STREAM["流式处理"]
+    STREAM --> TEXT["文本块 → 输出给用户"]
+    STREAM --> TOOL["tool_use → 执行器"]
+    TOOL --> PERM["5 阶段权限检查"]
+    PERM --> EXEC["tool.call()"]
+    EXEC --> RESULT["tool_result → 消息历史"]
+    RESULT --> HOOKS["停止钩子"]
+    HOOKS --> DEC{"继续?"}
+    DEC -->|"有工具调用"| QC
+    DEC -->|"end_turn"| DONE["完成"]
+    DONE --> PERSIST
+    subgraph "持久化"
+        PERSIST["JSONL 写入"]
+        PERSIST --> COST["费用累积"]
+        PERSIST --> STATE["状态通知"]
+        PERSIST --> EXTRACT["记忆提取"]
+    end
+    style INPUT fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style API fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style EXEC fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style DONE fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style PERSIST fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+</pre>
+
+<h3>文本流程说明</h3>
+<pre><code>用户输入
+  │
+  ├── queryContext.fetchSystemPromptParts()
+  │   ├── getSystemPrompt() → 工具描述 + 动态区段
+  │   ├── getUserContext() → 环境上下文
+  │   └── getSystemContext() → 系统信息
+  │
+  ├── startRelevantMemoryPrefetch()  ← 异步记忆召回
+  │
+  ▼
+claude.ts query()
+  ├── normalizeMessagesForAPI()      ← 验证 tool_use/result 配对
+  ├── inlineToolSchemas()            ← MCP 工具 schema 内联
+  └── call SDK with streaming        ← BetaMessageStreamParams
+  │
+  ▼
+Stream 处理 → AssistantMessage
+  ├── 文本块 → 直接输出给用户
+  └── tool_use 块 → StreamingToolExecutor
+       ├── 权限检查（5 阶段）
+       ├── tool.call() 执行
+       └── tool_result → 加入消息历史
+  │
+  ▼
+停止钩子 → { blockingErrors, preventContinuation }
+  │
+  ├── 有工具调用 → state 转移 → 继续循环
+  └── end_turn → Terminal('completed')
+  │
+  ▼
+持久化
+  ├── sessionStorage.insertMessageChain() → JSONL
+  ├── AppStateStore.setState() → 响应式通知
+  ├── cost-tracker 累积计费
+  └── [可选] EXTRACT_MEMORIES 后台提取记忆</code></pre>
+
+<div class="nav-link">
+  <a href="ch16.html">&larr; 上一章：关键设计原则</a>
+  <a href="ch18.html">下一章：请求组装全链路 &rarr;</a>
+</div>
+
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'dark',themeVariables:{darkMode:true,background:'#161b22',primaryColor:'#1f3a5f',primaryTextColor:'#e6edf3',primaryBorderColor:'#58a6ff',lineColor:'#58a6ff',secondaryColor:'#3b2e1a',tertiaryColor:'#2a1f3a',fontFamily:'-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,Helvetica,Arial,sans-serif',fontSize:'14px'},flowchart:{curve:'basis',useMaxWidth:true,htmlLabels:true,padding:15}});
+</script>
+</body>
+</html>

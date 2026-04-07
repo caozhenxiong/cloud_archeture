@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>七、上下文窗口管理</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>七、上下文窗口管理</h1>
+<p>这是 Claude Code 最复杂、最关键的设计——如何在有限的 context window 中维持长对话。</p>
+
+<h3>7.1 Token 阈值（以 200K context 为例）</h3>
+<table><tr><th>阶段</th><th>Token 值</th><th>行为</th></tr>
+<tr><td>正常运行</td><td>0 - 180K</td><td>继续</td></tr>
+<tr><td>警告显示</td><td>~180K</td><td>显示 "上下文剩余 20%"</td></tr>
+<tr><td>Auto-compact 触发</td><td>~187K</td><td>自动压缩启动</td></tr>
+<tr><td>阻塞限制</td><td>~197K</td><td>手动 / 紧急压缩</td></tr>
+<tr><td>API 拒绝</td><td>200K</td><td>prompt_too_long 错误</td></tr></table>
+<p>Opus 4.6 / Sonnet 4.6 支持 1M context；可通过 <code>CLAUDE_CODE_MAX_CONTEXT_TOKENS</code> 环境变量覆盖。</p>
+
+<h3>7.2 Token 计算</h3>
+<p><code>tokenCountWithEstimation(messages)</code> 是规范的 token 计量函数：</p>
+<pre><code>function tokenCountWithEstimation(messages): number {
+  // 1. 找最后一个有 usage 的 assistant message
+  // 2. 取 API 返回的精确 token 计数（input_tokens + output_tokens）
+  // 3. 对该消息之后新增的消息，用粗略估算：
+  //    roughTokenCountEstimation(content, bytesPerToken=4)
+  //    = Math.round(content.length / 4)
+  // 4. 特殊处理：JSON 文件用 bytesPerToken=2（JSON 密集，单字符 token 多）
+}</code></pre>
+<div class="note">
+<strong>为什么不精确计算每条消息的 token？</strong> 精确 tokenize 需要调用 tokenizer，开销大且不同模型 tokenizer 不同。Claude Code 的策略是"上次 API 返回的精确值 + 新增部分的粗估"——在大多数情况下足够准确，误差在几百 token 内，而阈值的 buffer（13K）远大于这个误差。
+</div>
+
+<h3>7.3 四层压缩策略（按执行顺序）</h3>
+
+<pre class="mermaid">
+flowchart TB
+    subgraph "第 1 层: 历史裁剪 Snip"
+        S1["裁剪旧历史尾部"]
+        S1 --> S2["返回释放的 token 数\n（最轻量，无 API 调用）"]
+    end
+    subgraph "第 2 层: 微压缩 Microcompact"
+        M1{"类型?"}
+        M1 -->|"时间型"| M2["清空超过 1 小时的\ntool_result"]
+        M1 -->|"缓存型"| M3["发送 cache_edits\n给 API（非破坏性）"]
+    end
+    subgraph "第 3 层: 上下文折叠"
+        CC1["将旧消息折叠为摘要投影"]
+        CC1 --> CC2["阶段化提交，跨轮次持久"]
+        CC2 --> CC3["在自动压缩之前运行"]
+    end
+    subgraph "第 4 层: 自动压缩 Autocompact"
+        AC1["调用 Claude 总结历史"]
+        AC1 --> AC2["最多 20K 输出 token"]
+        AC2 --> AC3{"PTL?"}
+        AC3 -->|"是"| AC4["截断最旧轮组(~20%)\n最多重试 3 次"]
+        AC3 -->|"否"| AC5["压缩后恢复"]
+        AC4 --> AC3
+        AC5 --> AC6["恢复: 5 文件(50K)\nSkill(25K)\nPlan 状态"]
+    end
+    S2 --> M1
+    M2 --> CC1
+    M3 --> CC1
+    CC3 --> AC1
+    style S1 fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style M1 fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style CC1 fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+    style AC1 fill:#3a1a1a,stroke:#f85149,color:#e6edf3
+</pre>
+
+<h4>Layer 1: Snip（历史裁剪）— 零成本，直接丢弃</h4>
+
+<table><tr><th>属性</th><th>值</th></tr>
+<tr><td>触发条件</td><td>feature gate <code>HISTORY_SNIP</code> 开启</td></tr>
+<tr><td>API 调用</td><td><strong>无</strong>（纯本地操作）</td></tr>
+<tr><td>裁剪粒度</td><td>按 API 轮次组（<code>groupMessagesByApiRound</code>），不拆分单条消息</td></tr>
+<tr><td>裁剪方向</td><td>从消息数组<strong>头部</strong>（最旧的轮次）开始删</td></tr>
+<tr><td>产出</td><td><code>snipTokensFreed</code> 传给 autocompact 阈值计算</td></tr></table>
+
+<pre><code>// 示例：裁剪前
+messages = [
+  {user: "查一下文件"}, {assistant: "好的", tool_use: Read},  // 轮次 1（旧）
+  {user: tool_result},  {assistant: "文件内容是..."},         // 轮次 1 续
+  {user: "改一下"},     {assistant: "好的", tool_use: Edit},  // 轮次 2
+  {user: tool_result},  {assistant: "改好了"},                // 轮次 2 续
+  {user: "再看看"},     {assistant: "...", tool_use: Read},   // 轮次 3（新）
+]
+
+// 裁剪后（丢弃轮次 1）
+messages = [
+  {user: "改一下"},     {assistant: "好的", tool_use: Edit},  // 轮次 2
+  {user: tool_result},  {assistant: "改好了"},                // 轮次 2 续
+  {user: "再看看"},     {assistant: "...", tool_use: Read},   // 轮次 3（新）
+]
+// snipTokensFreed = 轮次 1 的 token 数</code></pre>
+
+<div class="note">
+<strong>为什么按轮次组而不是按单条消息裁剪？</strong> 因为 API 要求 tool_use 和 tool_result 配对。如果只删一条，可能破坏配对导致 API 报错。按轮次组删保证了消息结构的完整性。Snip 释放的 token 数会传给 autocompact，让 autocompact 知道"已经释放了多少"，避免重复工作。
+</div>
+
+<h4>Layer 2: Microcompact（微压缩）— 轻量清理，两种路径</h4>
+
+<h4>2A. 时间型微压缩</h4>
+<table><tr><th>属性</th><th>值</th></tr>
+<tr><td>触发条件</td><td>距上次 assistant 消息 <strong>&gt; 60 分钟</strong>（可配置）</td></tr>
+<tr><td>API 调用</td><td><strong>无</strong>（本地修改消息）</td></tr>
+<tr><td>清理范围</td><td>可清理工具集：Bash、Read、Grep、Glob、WebSearch、WebFetch、Edit、Write</td></tr>
+<tr><td>保留策略</td><td>保留最近 <strong>5 个</strong>工具调用的 result 不清理</td></tr></table>
+
+<pre><code>// 触发判断
+const gapMinutes = (Date.now() - lastAssistantTimestamp) / 60_000
+if (gapMinutes >= 60) {  // 用户离开超过 1 小时
+
+  // 收集所有可清理的 tool_use IDs
+  const compactableIds = collectCompactableToolIds(messages)
+
+  // 保留最近 5 个，其余清空
+  const keepSet = new Set(compactableIds.slice(-5))
+
+  // 清空旧的 tool_result 内容
+  for (block of userMessage.content) {
+    if (block.type === 'tool_result' &amp;&amp; !keepSet.has(block.tool_use_id)) {
+      block.content = '[Old tool result content cleared]'  // 替换为占位符
+    }
+  }
+}</code></pre>
+
+<div class="note">
+<strong>为什么是 1 小时？</strong> 因为 Anthropic API 的 prompt cache TTL 是 1 小时。用户离开超过 1 小时后，缓存已经过期，旧的 tool_result 内容不再有缓存复用价值，清理掉不影响性能但能释放大量 token（一次 Read 结果可能上千 token）。<br><br>
+<strong>示例效果</strong>：假设用户下午 2 点读了 10 个文件（每个 2K token = 20K token），然后去吃饭。下午 3:30 回来继续对话——时间型微压缩清理最旧的 5 个文件 result（保留最近 5 个），释放约 10K token。
+</div>
+
+<h4>2B. 缓存型微压缩</h4>
+<table><tr><th>属性</th><th>值</th></tr>
+<tr><td>触发条件</td><td>feature gate <code>CACHED_MICROCOMPACT</code> 开启</td></tr>
+<tr><td>API 调用</td><td><strong>无额外调用</strong>（在下次正常 API 调用中附带 <code>cache_edits</code> 指令）</td></tr>
+<tr><td>本地修改</td><td><strong>不修改消息</strong>（与时间型不同！）</td></tr>
+<tr><td>原理</td><td>告诉 API 端"这些 tool_result 可以从缓存中删除"，API 端在缓存层面清理</td></tr></table>
+
+<div class="note">
+<strong>两种微压缩的核心区别</strong>：时间型直接改本地消息（<code>block.content = '[cleared]'</code>），适合缓存已过期的冷启动场景。缓存型不改本地消息，而是让 API 端在缓存层面清理，适合缓存仍有效的温启动场景——避免因修改消息内容导致缓存 key 变化而失效。
+</div>
+
+<h4>2C. API 端微压缩（<code>apiMicrocompact.ts</code>）</h4>
+<p>随 API 请求发送的策略指令，由 API 端执行：</p>
+<table><tr><th>策略</th><th>触发条件</th><th>做什么</th></tr>
+<tr><td><code>clear_thinking_20251015</code></td><td>始终开启</td><td>精简思考块（根据缓存年龄决定保留 1 个或全部）</td></tr>
+<tr><td><code>clear_tool_uses_20250919</code></td><td>input 超 <strong>180K</strong> token</td><td>清理旧 tool_result 内容（保留最近 <strong>40K</strong> token 的工具结果）</td></tr></table>
+
+<h4>Layer 3: Context Collapse（上下文折叠）— 虚拟压缩，不改原始数据</h4>
+
+<table><tr><th>属性</th><th>值</th></tr>
+<tr><td>触发条件</td><td>feature gate <code>CONTEXT_COLLAPSE</code> 开启，context 达到 <strong>~90%</strong></td></tr>
+<tr><td>API 调用</td><td><strong>需要</strong>（生成折叠摘要需要调 Claude）</td></tr>
+<tr><td>是否修改原始消息</td><td><strong>否</strong>（核心设计！原始消息保持不变）</td></tr>
+<tr><td>优先级</td><td>在 autocompact <strong>之前</strong>运行（能折叠就不全量压缩）</td></tr></table>
+
+<pre><code>// "读时投影视图"的含义：
+
+// REPL 中的原始消息数组（始终完整保留）
+repl.messages = [msg1, msg2, msg3, msg4, msg5, msg6, msg7, msg8]
+
+// Collapse Store 中存储的折叠摘要
+collapseStore = {
+  committed: [
+    { range: [msg1, msg2, msg3], summary: "用户让我查看文件并解释结构..." }
+  ]
+}
+
+// 每次 API 调用前，projectView() 生成投影视图
+messagesForQuery = projectView(repl.messages, collapseStore)
+// 结果 = [summary_of_1_2_3, msg4, msg5, msg6, msg7, msg8]
+//          ↑ 折叠摘要替换了前 3 条     ↑ 后 5 条保持原样</code></pre>
+
+<div class="note">
+<strong>"阶段化提交"机制</strong>：
+<ul>
+<li><strong>90% 阈值</strong>：Context Collapse 开始生成折叠摘要并存入 collapse store（但不立即应用）</li>
+<li><strong>下一轮 API 调用前</strong>：<code>projectView()</code> 从 collapse store 重放摘要，生成投影视图</li>
+<li><strong>跨 turn 持久</strong>：折叠摘要在 collapse store 中持久存在，多轮循环都能复用</li>
+<li><strong>95% 阈值</strong>：触发 blocking-spawn，生成新的 agent 分支来处理更多折叠</li>
+</ul>
+
+<strong>为什么不直接修改原始消息？</strong> 因为 JSONL 会话记录需要完整的消息历史来支持 <code>/resume</code>。如果直接修改了消息，恢复时就丢失了原始上下文。投影视图是"只读快照"——API 看到的是压缩版本，但磁盘上的完整历史保持不变。<br><br>
+
+<strong>与 autocompact 的协作</strong>：如果 Context Collapse 启用且成功释放了足够空间，<code>shouldAutoCompact()</code> 返回 false——跳过全量压缩。只有折叠不够用时才会降级到 Layer 4。
+</div>
+
+<h4>Layer 4: Autocompact（全量压缩）— 最重量级，需要额外 API 调用</h4>
+
+<table><tr><th>属性</th><th>值</th></tr>
+<tr><td>触发阈值</td><td><code>contextWindow - 20K(摘要预留) - 13K(buffer) = 167K</code>（200K 窗口下）</td></tr>
+<tr><td>API 调用</td><td><strong>需要</strong>（单独调 Claude 生成 5-15K token 的摘要）</td></tr>
+<tr><td>是否修改原始消息</td><td><strong>是</strong>（替换整个消息数组）</td></tr>
+<tr><td>PTL 重试</td><td>最多 3 次，每次截断最旧轮组的 ~20%</td></tr>
+<tr><td>熔断器</td><td>连续 3 次失败停止重试</td></tr></table>
+
+<h4>完整压缩流程</h4>
+<pre><code>// 步骤 1: 输入准备
+stripImagesFromMessages(messages)           // 删除图片（可能几十 K）
+stripReinjectedAttachments(messages)        // 删除会重新注入的 attachment
+
+// 步骤 2: 调用 Claude 生成摘要（独立 API 调用）
+const summary = await callModel({
+  system: BASE_COMPACT_PROMPT,  // "创建详细摘要，包含以下 9 个章节..."
+  messages: messages,            // 整段对话历史
+  max_tokens: 20_000,           // 摘要最多 20K token
+})
+
+// 步骤 3: PTL 重试（如果输入太长）
+if (summary.startsWith(PROMPT_TOO_LONG_ERROR)) {
+  for (let i = 0; i &lt; 3; i++) {
+    truncateHeadForPTLRetry(messages)  // 从最旧的轮次组删除 ~20%
+    summary = await callModel(...)      // 重试
+    if (!isPTL) break
+  }
+}
+
+// 步骤 4: 构建压缩后消息
+postCompactMessages = [
+  boundaryMarker,        // 系统消息：标记压缩边界（含压缩前大小、时间戳）
+  summaryMessage,        // 用户消息：5-15K token 的摘要
+  ...fileAttachments,    // 恢复最近读过的 5 个文件（50K 预算）
+  ...skillAttachments,   // 恢复已调用的 skill（25K 预算）
+  ...hookResults,        // 钩子输出
+]
+
+// 步骤 5: 清理状态
+runPostCompactCleanup()  // 清空所有缓存（微压缩状态、系统提示缓存等）</code></pre>
+
+<h4>压缩前后对比示例</h4>
+<pre><code>// ========= 压缩前 =========
+messages = [
+  user("帮我重构 auth 模块"),                              // 1K token
+  assistant("好的，先读一下文件", tool_use: Read),           // 0.5K
+  user(tool_result: "auth.ts 的内容..."),                   // 8K（大文件）
+  assistant("我看到了几个问题...", tool_use: Edit),          // 2K
+  user(tool_result: "文件已更新"),                           // 0.1K
+  assistant("改好了第一处，接下来..."),                       // 1K
+  ...（重复 50 轮类似交互）
+]
+// 总计: ~170K token（接近 200K 限制）
+
+// ========= 压缩后 =========
+messages = [
+  system("[CompactBoundary] 压缩前: 170K tokens, 时间: 14:30"),
+  user("&lt;summary&gt;
+    1. 用户要求重构 auth 模块
+    2. 已读取 auth.ts, middleware.ts, types.ts
+    3. 完成了 3 处修改：提取接口、拆分中间件、添加类型
+    4. 遇到循环引用问题，通过延迟导入解决
+    5. 还剩：单元测试未写、文档未更新
+    ...
+  &lt;/summary&gt;"),                                            // 8K token
+  user(attachment: "auth.ts 当前内容..."),                   // 5K（恢复的文件）
+  user(attachment: "middleware.ts 当前内容..."),              // 4K
+  user(attachment: "types.ts 当前内容..."),                  // 2K
+]
+// 总计: ~20K token（释放了 150K，可以继续对话）</code></pre>
+
+<h4>文件恢复选择策略</h4>
+<pre><code>// 从 preCompactReadFileState 中选最近读过的文件
+POST_COMPACT_MAX_FILES_TO_RESTORE = 5     // 最多 5 个文件
+POST_COMPACT_TOKEN_BUDGET = 50_000        // 5 个文件总共 50K token
+POST_COMPACT_MAX_TOKENS_PER_FILE = 5_000  // 单个文件最多 5K token
+
+// 选择标准：按最后访问时间排序，取最近的 5 个
+// 如果文件超过 5K token，截断到 5K
+// 总预算 50K 用完即止</code></pre>
+
+<div class="note">
+<strong>为什么要恢复文件？</strong> 压缩后模型"忘了"文件内容，如果下一轮需要 Edit 文件，模型不知道 old_string 是什么。恢复最近的 5 个文件让模型能继续编辑，不用重新 Read。<br><br>
+<strong>PTL 重试的截断策略</strong>：每次从最旧的 API 轮次组（<code>groupMessagesByApiRound</code>）删除约 20% 的消息，最多重试 3 次。这意味着最坏情况下会丢弃 ~50% 的历史。如果 3 次后仍然 PTL → 熔断器触发，终止压缩。<br><br>
+<strong>Session Memory Compact 优化</strong>：在全量压缩之前，优先检查磁盘上是否已有 session memory 摘要可以复用。如果有，跳过 API 调用直接用磁盘摘要，保留最近 10K-40K token 的原始消息。这省了一次 API 调用（约 170K input token 的成本）。
+</div>
+
+<h4>压缩后的状态清理</h4>
+<pre><code>// 压缩后必须清理所有缓存，因为消息数组已经完全替换
+runPostCompactCleanup():
+  → resetMicrocompactState()         // 微压缩状态（tool ID 追踪）
+  → resetContextCollapse()           // 折叠 store
+  → getUserContext.cache.clear()     // 用户上下文缓存
+  → clearSystemPromptSections()      // 系统提示区段缓存
+  → clearClassifierApprovals()       // 权限分类器审批缓存
+  → clearSessionMessagesCache()      // 会话消息缓存
+  // 注意：不清空 invoked_skills（需要跨多次压缩持久化）</code></pre>
+
+<h3>7.4 四层策略的设计哲学</h3>
+<div class="note">
+<strong>越轻量的手段越先用</strong>：Snip（零成本删消息）→ Microcompact（替换占位符）→ Context Collapse（虚拟投影）→ Autocompact（额外 API 调用）。每层能释放的空间不同，但成本也不同：
+<table><tr><th>层</th><th>成本</th><th>释放量</th><th>信息损失</th></tr>
+<tr><td>Snip</td><td>零（纯本地）</td><td>小（旧轮次）</td><td>高（直接丢弃）</td></tr>
+<tr><td>Microcompact</td><td>零（本地/缓存）</td><td>中（工具结果）</td><td>中（结果丢失，调用记录保留）</td></tr>
+<tr><td>Context Collapse</td><td>中（需要 API 生成摘要）</td><td>大（多轮折叠）</td><td>低（摘要保留关键信息）</td></tr>
+<tr><td>Autocompact</td><td>高（170K+ input 的 API 调用）</td><td>最大（整段历史）</td><td>中低（9 章节结构化摘要 + 文件恢复）</td></tr></table>
+
+<strong>大多数对话不需要走到 Layer 4</strong>。短对话（&lt;50 轮）可能 Snip + Microcompact 就够了。中等对话（50-200 轮）Context Collapse 可以覆盖。只有极长对话（200+ 轮）才会触发全量压缩——而此时 Session Memory Compact 可能还能避免一次 API 调用。
+</div>
+
+<h3>7.4 压缩后的消息结构</h3>
+<pre><code>[CompactBoundary marker]       ← 元数据：压缩前大小、时间戳
+  → [Summary message]          ← 压缩摘要（5-15K token）
+  → [File attachments]         ← 恢复的文件（最多 5 个，50K 预算）
+  → [Hook results]             ← 压缩后钩子输出
+  → [Recent messages kept]     ← 从 session memory compact 保留（10-40K）
+  → [Delta attachments]        ← 工具/Agent/MCP 增量</code></pre>
+
+<h3>7.5 压缩摘要提示词结构</h3>
+<pre><code>&lt;analysis&gt;
+[思考过程、技术准确性检查]
+&lt;/analysis&gt;
+
+&lt;summary&gt;
+1. Primary Request and Intent（主要请求和意图）
+2. Key Technical Concepts（关键技术概念）
+3. Files and Code Sections（文件和代码段，含代码片段）
+4. Errors and fixes（错误和修复）
+5. Problem Solving（解决思路）
+6. All user messages（所有用户消息）
+7. Pending Tasks（待办任务）
+8. Current Work / Work Completed（当前工作/已完成工作）
+9. Optional Next Step（可选下一步，含近期消息原文引用）
+&lt;/summary&gt;</code></pre>
+
+<h3>7.6 大工具结果管理 (<code>toolResultStorage.ts</code>)</h3>
+<ul>
+<li>超过 50K 字符的 tool result 持久化到磁盘</li>
+<li>消息中替换为 2K 的预览 + <code>&lt;persisted-output&gt;</code> 标签</li>
+<li>时间型微压缩时标记为 <code>[Old tool result content cleared]</code></li>
+</ul>
+
+<div class="nav-link">
+  <a href="ch06.html">&larr; 上一章：权限系统</a>
+  <a href="ch08.html">下一章：系统提示构建 &rarr;</a>
+</div>
+
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'dark',themeVariables:{darkMode:true,background:'#161b22',primaryColor:'#1f3a5f',primaryTextColor:'#e6edf3',primaryBorderColor:'#58a6ff',lineColor:'#58a6ff',secondaryColor:'#3b2e1a',tertiaryColor:'#2a1f3a',fontFamily:'-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,Helvetica,Arial,sans-serif',fontSize:'14px'},flowchart:{curve:'basis',useMaxWidth:true,htmlLabels:true,padding:15}});
+</script>
+</body>
+</html>

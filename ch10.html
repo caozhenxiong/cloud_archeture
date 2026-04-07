@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>十、记忆系统</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>十、记忆系统 (<code>memdir/</code>)</h1>
+
+<h3>10.1 存储结构</h3>
+<pre><code>~/.claude/projects/&lt;sanitized-git-root&gt;/memory/
+  ├── MEMORY.md              ← 索引文件（始终注入 system prompt）
+  ├── user_role.md           ← 具体记忆文件
+  ├── feedback_testing.md
+  ├── project_auth.md
+  └── team/                  ← Team memory（TEAMMEM gate 开启时）
+        ├── MEMORY.md
+        └── ...</code></pre>
+<p>路径解析优先级：</p>
+<ol>
+<li><code>CLAUDE_COWORK_MEMORY_PATH_OVERRIDE</code> 环境变量（Cowork 用）</li>
+<li><code>autoMemoryDirectory</code> in settings.json（仅信任来源：policy/local/user，排除 projectSettings 防恶意仓库）</li>
+<li><code>&lt;memoryBase&gt;/projects/&lt;sanitized-git-root&gt;/memory/</code></li>
+</ol>
+<p>安全设计：以 <strong>Git repo 规范根目录</strong>为 key（worktrees 共享同一份记忆），路径验证防注入（拒绝相对路径、根路径、UNC 路径、null byte）。</p>
+
+<h3>10.2 记忆类型（4 种固定分类）</h3>
+<table><tr><th>类型</th><th>存什么</th><th>不存什么</th></tr>
+<tr><td><code>user</code></td><td>用户角色、偏好、技能背景</td><td>代码结构、文件路径</td></tr>
+<tr><td><code>feedback</code></td><td>Claude 被纠正/确认的行为模式</td><td>临时任务状态</td></tr>
+<tr><td><code>project</code></td><td>项目背景、决策、截止日期</td><td>可从 git log 推断的内容</td></tr>
+<tr><td><code>reference</code></td><td>外部系统指针（Linear、Grafana 等）</td><td>代码架构</td></tr></table>
+<p>每个文件有 YAML frontmatter：<code>name</code> / <code>description</code>（召回时语义匹配用）/ <code>type</code>。</p>
+
+<h3>10.3 记忆读取（两条路径）</h3>
+
+<h4>路径 1：始终加载（system prompt 注入）</h4>
+<pre class="mermaid">
+flowchart LR
+    R1["会话启动"] --> R2["读取 MEMORY.md\n索引文件"]
+    R2 --> R3["截断处理\n上限 200 行 / 25KB\n超出追加警告"]
+    R3 --> R4["注入 system prompt\n每次会话都加载"]
+    style R1 fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style R2 fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style R3 fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style R4 fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+</pre>
+
+<h4>路径 2：按需召回（sideQuery 语义选择）</h4>
+<pre class="mermaid">
+flowchart LR
+    P1["每轮 query 前\n（异步预取）"] --> P2["scanMemoryFiles()\n扫描所有 .md 文件\n读取前 30 行 frontmatter"]
+    P2 --> P3["formatMemoryManifest()\n格式化为清单：\n文件名 + 描述 + 类型 + 时间\n排除已 surface 过的文件"]
+    P3 --> P4["sideQuery（Sonnet 模型）\n输入：用户问题 + 清单\n输出：最相关的最多 5 个文件名\nmax_tokens: 256"]
+    P4 --> P5["读取选中文件全文内容"]
+    P5 --> P6["作为 attachment\n注入当前轮次上下文"]
+    style P1 fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style P4 fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style P5 fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+    style P6 fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+</pre>
+<p>关键设计：不读全文，只用 <code>description</code> 字段做语义匹配，避免 token 浪费。已在上轮 surface 过的文件排除（<code>alreadySurfaced</code>），让 5 个 slot 全用在新候选上。</p>
+
+<h4>sideQuery Prompt 原文</h4>
+<pre><code>You are selecting memories that will be useful to Claude Code...
+Return a list of filenames for the memories that will clearly be useful (up to 5).
+Only include memories that you are certain will be helpful based on their name and description.</code></pre>
+<p>sideQuery 使用 Sonnet 模型，<code>max_tokens: 256</code>，输入为用户当前问题 + 记忆清单（文件名 + description + type + timestamp）。</p>
+
+<h3>10.4 记忆写入（三种模式）</h3>
+
+<pre class="mermaid">
+flowchart LR
+    subgraph "模式 1: 手动写入"
+        W1["Claude 主动决定保存\n（通过 Write 工具）"] --> W2["写入 memory/*.md\n含 YAML frontmatter"]
+        W2 --> W3["更新 MEMORY.md 索引\n添加一行指针"]
+    end
+    subgraph "模式 2: 后台提取 EXTRACT_MEMORIES"
+        WE1["每轮 turn 结束\n（feature gate 控制）"] --> WE2["后台独立 Agent\n分析对话内容"]
+        WE2 --> WE3{"主 Agent\n已写过?"}
+        WE3 -->|"是"| WE4["跳过该范围\n避免重复"]
+        WE3 -->|"否"| WE5["提取并写入\n记忆文件"]
+    end
+    subgraph "模式 3: KAIROS 每日日志"
+        K1["长时运行\nAssistant 会话"] --> K2["追加写入日志\nlogs/YYYY/MM/\nYYYY-MM-DD.md"]
+        K2 --> K3["每晚 /dream skill\n蒸馏日志 → 主题文件\n+ 重建 MEMORY.md"]
+    end
+    style W1 fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style WE2 fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+    style WE3 fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style K2 fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+    style K3 fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+</pre>
+
+<h3>10.5 Team Memory（TEAMMEM gate）</h3>
+<p>在 <code>memory/team/</code> 下维护共享记忆：</p>
+<table><tr><th>记忆类型</th><th>范围</th></tr>
+<tr><td><code>user</code></td><td>始终私有</td></tr>
+<tr><td><code>feedback</code></td><td>默认私有，项目级约定可共享</td></tr>
+<tr><td><code>project</code></td><td>强烈建议共享</td></tr>
+<tr><td><code>reference</code></td><td>按具体情况</td></tr></table>
+<p>私有记忆不与团队同步；团队记忆对所有团队成员可见。</p>
+
+<h3>10.6 记忆写入补充细节</h3>
+<h4>标准模式</h4>
+<p>Claude 主 Agent 通过 Write 工具写文件 → 更新 MEMORY.md 索引。两步操作，由系统提示指导。写入的文件必须包含 YAML frontmatter（name / description / type），<code>description</code> 字段尤其关键——它是 sideQuery 语义匹配的唯一依据。</p>
+<h4>EXTRACT_MEMORIES 模式</h4>
+<p>每轮 turn 结束后，后台起独立 Agent 分析对话。如果主 Agent 已写过（<code>hasMemoryWritesSince</code>），提取 Agent 跳过该范围避免重复。两者互补：主 Agent 主动写 + 提取 Agent 兜底补漏。</p>
+<h4>KAIROS 模式</h4>
+<p>面向持续运行的 Assistant 长会话：不维护 MEMORY.md 索引，改为追加写日志 <code>logs/YYYY/MM/YYYY-MM-DD.md</code>。每晚由 <code>/dream</code> skill 蒸馏日志 → 生成 topic 文件 + 重建 MEMORY.md。<strong>缓存友好设计</strong>：路径用模式描述（不内联当前日期），避免 prompt cache 失效。</p>
+
+<h3>10.7 过往上下文搜索</h3>
+<p>记忆不够时，可搜索两个来源：</p>
+<pre><code>1. 记忆文件：Grep pattern="&lt;search term&gt;" path="memory/" glob="*.md"
+2. 会话日志（最后手段）：Grep pattern="&lt;search term&gt;" path="sessions/" glob="*.jsonl"</code></pre>
+
+<div class="nav-link">
+  <a href="ch09.html">&larr; 上一章：状态管理与持久化</a>
+  <a href="ch11.html">下一章：MCP 集成 &rarr;</a>
+</div>
+
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'dark',themeVariables:{darkMode:true,background:'#161b22',primaryColor:'#1f3a5f',primaryTextColor:'#e6edf3',primaryBorderColor:'#58a6ff',lineColor:'#58a6ff',secondaryColor:'#3b2e1a',tertiaryColor:'#2a1f3a',fontFamily:'-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,Helvetica,Arial,sans-serif',fontSize:'14px'},flowchart:{curve:'basis',useMaxWidth:true,htmlLabels:true,padding:15}});
+</script>
+</body>
+</html>

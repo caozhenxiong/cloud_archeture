@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>三、核心 Agent 循环</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>三、核心 Agent 循环 (<code>query.ts</code>)</h1>
+<p>这是 Claude Code 最核心的部分——一个 <code>while(true)</code> 异步生成器状态机。</p>
+
+<h3>3.1 循环状态（State）</h3>
+<pre><code>type State = {
+  messages: Message[]                          // 完整对话历史
+  toolUseContext: ToolUseContext                // 工具执行上下文
+  autoCompactTracking: AutoCompactTrackingState // 压缩追踪状态
+  maxOutputTokensRecoveryCount: number         // 输出 token 恢复计数（上限 3）
+  hasAttemptedReactiveCompact: boolean         // 防止无限压缩循环
+  maxOutputTokensOverride: number | undefined  // 输出 token 覆盖值
+  pendingToolUseSummary: Promise&lt;...&gt;          // 待处理的工具摘要
+  stopHookActive: boolean | undefined          // 停止钩子是否活跃
+  turnCount: number                            // 当前轮数
+  transition: Continue | undefined             // 上次迭代的继续原因
+}</code></pre>
+
+<h3>3.2 每轮执行流程（含流式工具执行时序）</h3>
+<pre><code>while (true) {
+  // ① 上下文压缩预处理（按顺序）
+  snip           → 删除旧历史尾部，释放 token
+  microcompact   → 基于 tool_use_id 的缓存编辑 / 时间过期清理
+  contextCollapse → 折叠旧消息为摘要投影
+  autocompact    → 超过阈值时调用 Claude 总结整段历史
+
+  // ② 构建完整系统提示 + 异步记忆预取
+  fullSystemPrompt = appendSystemContext(systemPrompt, systemContext)
+  startRelevantMemoryPrefetch()  // 异步，不阻塞
+
+  // ③ 调用 Anthropic API（流式） + 流式工具执行
+  for await (const message of deps.callModel(...)) {
+    // 文本块 → 直接 yield 给上层渲染
+    // tool_use 块 → 立即注册到 StreamingToolExecutor
+    if (streamingToolExecutor &amp;&amp; toolBlock)
+      streamingToolExecutor.addTool(toolBlock, message)
+      // addTool 内部：canExecuteTool() ?
+      //   → 安全工具：立即在后台启动执行
+      //   → 不安全工具：排队等待
+
+    // 在流持续进行的同时，检查已完成的工具
+    for (const result of streamingToolExecutor.getCompletedResults())
+      yield result.message  // 工具结果可能在 API 流还没结束时就产出
+  }
+
+  // ④ API 流结束后，收集剩余工具结果
+  for await (const update of getRemainingResults()) {
+    yield update.message
+  }
+
+  // ⑤ 停止钩子检查（后台任务：记忆提取、提示建议等）
+  handleStopHooks() → { blockingErrors, preventContinuation }
+
+  // ⑥ 状态转移决策
+  if (needsFollowUp)
+    → next_turn（把 tool_result 加入消息，继续循环）
+  else
+    → 判断链：恢复路径（6 种）或 终止（10 种原因）
+}</code></pre>
+
+<h4>流式工具执行时序图</h4>
+<pre><code>时间 →
+┌─────────────────────────────────────────────────────┐
+│ API 流式输出                                         │
+│  [text...] [tool_use A] [text...] [tool_use B] [end] │
+│               ↓                      ↓               │
+│          addTool(A)             addTool(B)            │
+│          ↓ 安全? 立即执行        ↓ 排队等待            │
+│          ┌──────────┐                                 │
+│          │ 工具 A 执行 │ ← 与 API 流并行               │
+│          └────┬─────┘                                 │
+│               ↓                                       │
+│          yield result_A  ← API 流还在进行时就产出       │
+├───────────────────────────────────────────────────────┤
+│ API 流结束                                            │
+│          ┌──────────┐                                 │
+│          │ 工具 B 执行 │ ← getRemainingResults()       │
+│          └────┬─────┘                                 │
+│               ↓                                       │
+│          yield result_B                               │
+└─────────────────────────────────────────────────────┘</code></pre>
+
+<div class="note">
+<strong>流式执行是 Claude Code 的核心性能优化</strong>：工具 A 在 API 还在输出时就已经执行完毕并返回结果。总延迟 ≈ max(API 输出时间, 工具执行时间)，而非两者之和。安全工具（<code>isConcurrencySafe = true</code>，如 Read、Glob、Grep）可以在流中并发执行；不安全工具（如 Edit、Write、Bash）排队到流结束后串行执行。
+</div>
+
+<h3>3.3 API stop_reason 与控制流的关系</h3>
+<p>API 返回的 <code>stop_reason</code> <strong>不直接对应到</strong> continue 类型。query.ts 根据<strong>消息内容</strong>判断：</p>
+<table><tr><th>API stop_reason</th><th>query.ts 怎么处理</th><th>结果</th></tr>
+<tr><td><code>tool_use</code></td><td>消息中有 tool_use 块 → <code>needsFollowUp = true</code></td><td><strong>跳过所有终止检查</strong>，直接进入工具执行阶段</td></tr>
+<tr><td><code>end_turn</code></td><td>消息中无 tool_use 块 → <code>needsFollowUp = false</code></td><td>进入终止/恢复检查阶段</td></tr>
+<tr><td><code>max_tokens</code></td><td>消息被 withhold → <code>isWithheldMaxOutputTokens = true</code></td><td>触发 escalate/recovery 恢复路径</td></tr></table>
+
+<pre><code>// 关键：stop_reason === 'tool_use' 不可靠（注释原文）
+// 真正的判断基于 toolUseBlocks.length > 0
+let needsFollowUp = false
+// ...流式处理中...
+if (toolUseBlocks.length > 0) needsFollowUp = true</code></pre>
+
+<div class="note">
+<strong>为什么不直接用 stop_reason？</strong> 因为 API 的 <code>stop_reason</code> 并不总是准确设置（源码注释原文："stop_reason === 'tool_use' is unreliable"）。所以 query.ts 自己在流式处理中追踪是否收到了 tool_use 块，用 <code>needsFollowUp</code> 作为唯一的循环出口信号。
+</div>
+
+<h3>3.4 状态转移决策：完整判断链</h3>
+<p>当 <code>needsFollowUp = false</code>（无工具调用）时，按以下顺序逐级判断：</p>
+
+<pre class="mermaid">
+flowchart TB
+    START["needsFollowUp\n== false"] --> C1{"PTL 413 +\n未尝试过 drain?"}
+    C1 -->|"是"| DRAIN["collapse_drain_retry\n清空折叠队列"]
+    C1 -->|"否"| C2{"PTL 413 或\n媒体错误?"}
+    C2 -->|"是，且 compact 成功"| COMPACT["reactive_compact_retry\n响应式压缩"]
+    C2 -->|"compact 失败"| TERM_PTL["终止: prompt_too_long"]
+    C2 -->|"否"| C3{"首次 max_tokens\n且未升级过?"}
+    C3 -->|"是"| ESCALATE["max_output_tokens_escalate\n8K → 64K"]
+    C3 -->|"否"| C4{"max_tokens 且\n恢复次数 &lt; 3?"}
+    C4 -->|"是"| RECOVERY["max_output_tokens_recovery\n注入继续消息"]
+    C4 -->|"否"| C5{"有 API 错误?"}
+    C5 -->|"是"| TERM_ERR["终止: completed\n（带错误信息）"]
+    C5 -->|"否"| C6["运行 Stop Hooks"]
+    C6 --> C7{"preventContinuation?"}
+    C7 -->|"是"| TERM_HOOK["终止: stop_hook_prevented"]
+    C7 -->|"否"| C8{"有 blockingErrors?"}
+    C8 -->|"是"| HOOK_BLOCK["stop_hook_blocking\n错误注入为用户消息"]
+    C8 -->|"否"| C9{"TOKEN_BUDGET 启用\n且 action == continue?"}
+    C9 -->|"是"| BUDGET["token_budget_continuation\n附带使用量提示"]
+    C9 -->|"否"| TERM_DONE["终止: completed"]
+    style DRAIN fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style COMPACT fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style ESCALATE fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style RECOVERY fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style HOOK_BLOCK fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style BUDGET fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style TERM_PTL fill:#3a1a1a,stroke:#f85149,color:#e6edf3
+    style TERM_ERR fill:#3a1a1a,stroke:#f85149,color:#e6edf3
+    style TERM_HOOK fill:#3a1a1a,stroke:#f85149,color:#e6edf3
+    style TERM_DONE fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+</pre>
+
+<div class="note">
+<strong>判断顺序很重要</strong>：先尝试恢复（collapse → compact → escalate → recovery），恢复都失败才终止。Stop Hooks 在恢复路径之后运行，Token Budget 在最后检查。PTL 恢复失败时<strong>不运行</strong> Stop Hooks——因为钩子本身可能产生消息，加剧 token 超限（防死亡螺旋）。
+</div>
+
+<h3>3.5 7 种 continue 路径的精确行为</h3>
+
+<h4>① <code>next_turn</code> — 正常下一轮</h4>
+<pre><code>// 触发：needsFollowUp == true（模型返回了 tool_use 块）
+// 这是最常见的路径，占 90%+ 的状态转移
+
+state = {
+  messages: [...messagesForQuery, ...assistantMessages, ...toolResults],
+  //         原有历史          + 本轮助手回复        + 工具执行结果
+  maxOutputTokensRecoveryCount: 0,    // 重置
+  hasAttemptedReactiveCompact: false,  // 重置
+  transition: { reason: 'next_turn' }
+}</code></pre>
+<div class="note">工具执行完毕后，assistant 消息（含 tool_use 块）和所有 tool_result 追加到消息数组，进入下一轮循环。恢复计数器全部重置。</div>
+
+<h4>② <code>max_output_tokens_escalate</code> — 首次升级 8K→64K</h4>
+<pre><code>// 触发条件：
+//   isWithheldMaxOutputTokens(lastMessage)     API 返回 max_tokens
+//   && capEnabled                               OTK slot 功能启用
+//   && maxOutputTokensOverride === undefined     还没升级过
+//   && !process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS  用户没手动设置
+
+state = {
+  messages: messagesForQuery,  // 保持原消息不变（不注入任何用户消息）
+  maxOutputTokensOverride: ESCALATED_MAX_TOKENS,  // 设为 64K
+  transition: { reason: 'max_output_tokens_escalate' }
+}
+// 下一轮 API 调用将使用 64K 而非 8K 作为 max_tokens</code></pre>
+<div class="note"><strong>为什么不注入用户消息？</strong> 升级是透明的——模型不需要知道限制变了，只需要更大的输出空间继续写。注入消息反而会干扰模型的输出连贯性。</div>
+
+<h4>③ <code>max_output_tokens_recovery</code> — 多轮恢复（最多 3 次）</h4>
+<pre><code>// 触发条件：
+//   isWithheldMaxOutputTokens(lastMessage)              仍然超限
+//   && maxOutputTokensRecoveryCount < MAX_RECOVERY_LIMIT  恢复次数 < 3
+
+recoveryMessage = createUserMessage({
+  content: "Output token limit hit. Resume directly from where you stopped...",
+  isMeta: true,  // 虚拟消息，不持久化
+})
+
+state = {
+  messages: [...messagesForQuery, ...assistantMessages, recoveryMessage],
+  //         原历史            + 被截断的助手回复     + "请继续"提示
+  maxOutputTokensRecoveryCount: count + 1,  // 递增（最多到 3）
+  maxOutputTokensOverride: undefined,        // 清空升级配置
+  transition: { reason: 'max_output_tokens_recovery', attempt: count + 1 }
+}</code></pre>
+<div class="note">向模型注入元消息，要求从截断处继续输出。被截断的 assistant 消息保留在历史中（模型能看到自己写了什么），recovery 消息提示"直接继续，不要道歉"。3 次后放弃。</div>
+
+<h4>④ <code>collapse_drain_retry</code> — 清空折叠队列</h4>
+<pre><code>// 触发条件：
+//   feature('CONTEXT_COLLAPSE')                          功能启用
+//   && isWithheld413                                     PTL 413 错误
+//   && state.transition?.reason !== 'collapse_drain_retry'  没尝试过（只试一次）
+//   && drained.committed > 0                              确实有可清空的折叠
+
+state = {
+  messages: drained.messages,  // 替换为 drain 后的消息（更短）
+  hasAttemptedReactiveCompact, // 保留（不重置，传递给后续路径）
+  transition: { reason: 'collapse_drain_retry', committed: drained.committed }
+}</code></pre>
+<div class="note">Context Collapse 的阶段化提交机制可能有未清空的折叠摘要。Drain 将这些摘要正式应用到消息数组，释放 token。<strong>只尝试一次</strong>——transition 字段记录了已 drain 过，下一轮不会重复。</div>
+
+<h4>⑤ <code>reactive_compact_retry</code> — 响应式压缩</h4>
+<pre><code>// 触发条件：
+//   (isWithheld413 || isWithheldMedia)      PTL 或媒体大小错误
+//   && reactiveCompact 可用
+//   && tryReactiveCompact() 返回 compacted   压缩成功
+
+state = {
+  messages: compacted.messages,        // 压缩后的消息（大幅缩短）
+  autoCompactTracking: undefined,      // 清空增量追踪（已全量压缩）
+  hasAttemptedReactiveCompact: true,   // ★ 设置防护位，后续不再尝试
+  transition: { reason: 'reactive_compact_retry' }
+}</code></pre>
+<div class="note"><code>hasAttemptedReactiveCompact = true</code> 是关键的防无限循环护栏。如果压缩后的消息<strong>仍然</strong>触发 PTL，这个标志位阻止再次压缩 → 走到终止路径 <code>prompt_too_long</code>。</div>
+
+<h4>⑥ <code>stop_hook_blocking</code> — 钩子阻塞错误</h4>
+<pre><code>// 触发条件：
+//   stopHookResult.blockingErrors.length > 0   钩子返回了阻塞错误
+//   && !stopHookResult.preventContinuation      但没有硬停止
+
+state = {
+  messages: [...messagesForQuery, ...assistantMessages, ...blockingErrors],
+  //         原历史            + 助手回复            + 错误消息（作为用户消息）
+  maxOutputTokensRecoveryCount: 0,   // 重置
+  stopHookActive: true,              // ★ 标记钩子活跃，下一轮跳过钩子检查
+  transition: { reason: 'stop_hook_blocking' }
+}</code></pre>
+<div class="note">钩子的错误作为用户消息注入，让模型"看到"错误并尝试修复。<code>stopHookActive = true</code> 确保下一轮不再运行钩子（避免同一个钩子反复阻塞）。</div>
+
+<h4>⑦ <code>token_budget_continuation</code> — 预算余量继续</h4>
+<pre><code>// 触发条件：
+//   feature('TOKEN_BUDGET')           功能启用
+//   && decision.action === 'continue'  预算检查决定继续
+//   // decision 由以下逻辑决定：
+//   //   turnTokens < budget * 0.9 → continue
+//   //   连续 3 次增量 < 500 token → stop（收益递减）
+
+nudgeMessage = createUserMessage({
+  content: decision.nudgeMessage,  // 如 "You have budget remaining, continue..."
+  isMeta: true,
+})
+
+state = {
+  messages: [...messagesForQuery, ...assistantMessages, nudgeMessage],
+  maxOutputTokensRecoveryCount: 0,    // 重置
+  hasAttemptedReactiveCompact: false,  // 重置
+  transition: { reason: 'token_budget_continuation' }
+}</code></pre>
+
+<h3>3.6 transition 防护机制</h3>
+<p>上一轮的 <code>transition.reason</code> 会影响当前轮的行为，防止相同恢复路径重复尝试：</p>
+<table><tr><th>上一轮 transition</th><th>当前轮怎么检查</th><th>效果</th></tr>
+<tr><td><code>collapse_drain_retry</code></td><td><code>state.transition?.reason !== 'collapse_drain_retry'</code></td><td>drain 过一次就不再 drain，直接走 reactive compact</td></tr>
+<tr><td><code>reactive_compact_retry</code></td><td><code>hasAttemptedReactiveCompact === true</code></td><td>compact 过一次就不再 compact，走终止路径</td></tr>
+<tr><td><code>max_output_tokens_escalate</code></td><td><code>maxOutputTokensOverride !== undefined</code></td><td>已升级到 64K，不再升级，走多轮 recovery</td></tr>
+<tr><td><code>stop_hook_blocking</code></td><td><code>stopHookActive === true</code></td><td>下一轮跳过钩子检查，避免同一钩子反复阻塞</td></tr>
+<tr><td><code>next_turn</code></td><td>所有计数器重置</td><td>正常轮次，完整恢复能力可用</td></tr></table>
+
+<h3>3.7 终止条件</h3>
+<table><tr><th>Terminal Reason</th><th>触发位置</th><th>含义</th></tr>
+<tr><td><code>completed</code></td><td>判断链末尾（默认）</td><td>Claude 正常结束（end_turn 且无需恢复）</td></tr>
+<tr><td><code>prompt_too_long</code></td><td>collapse + compact 都失败后</td><td>PTL 恢复策略耗尽，无法继续</td></tr>
+<tr><td><code>stop_hook_prevented</code></td><td>Stop Hook 返回 preventContinuation</td><td>钩子硬停止，不允许继续</td></tr>
+<tr><td><code>image_error</code></td><td>图像处理阶段</td><td>图像大小/调整大小失败</td></tr>
+<tr><td><code>model_error</code></td><td>API 调用阶段</td><td>模型 API 异常</td></tr>
+<tr><td><code>aborted_streaming</code></td><td>流式输出中用户按 Ctrl+C</td><td>用户中断流式传输</td></tr>
+<tr><td><code>aborted_tools</code></td><td>工具执行中用户按 Ctrl+C</td><td>用户中断工具执行</td></tr>
+<tr><td><code>hook_stopped</code></td><td>PreToolUse/PostToolUse 钩子</td><td>工具钩子阻止继续</td></tr>
+<tr><td><code>max_turns</code></td><td>循环开始时检查</td><td>达到最大轮数限制（SDK/无头模式）</td></tr>
+<tr><td><code>blocking_limit</code></td><td>token 计算阶段</td><td>硬 token 限制，无法压缩</td></tr></table>
+
+<h3>3.8 错误恢复机制总结</h3>
+<p><strong>Max Output Tokens 恢复（两阶段）</strong>：</p>
+<ol>
+<li>阶段 1（escalate）：透明升级 8K → 64K，不注入消息，不告知模型</li>
+<li>阶段 2-4（recovery）：注入"请继续"元消息，最多 3 次。被截断的 assistant 消息保留在历史中</li>
+<li>护栏：<code>hasAttemptedReactiveCompact</code> 在所有恢复路径中保留，防止无限循环</li>
+</ol>
+<p><strong>Prompt Too Long 413 恢复（两步降级）</strong>：</p>
+<ol>
+<li>第一步：尝试 Context Collapse drain（清空折叠队列，轻量）</li>
+<li>第二步：尝试 Reactive Compact（全量压缩，重量）</li>
+<li>都失败：终止，<strong>不运行停止钩子</strong>（钩子可能产生消息，加剧 token 超限 → 死亡螺旋）</li>
+</ol>
+<p><strong>模型回退</strong>：</p>
+<pre><code>catch (FallbackTriggeredError) {
+  → 清理思考签名（thinking blocks 格式可能不兼容）
+  → 清空未完成的 assistant/tool messages（状态干净）
+  → 使用 fallback 模型重试当前轮
+}</code></pre>
+
+<h3>3.9 Token 预算管理</h3>
+<pre><code>COMPLETION_THRESHOLD = 0.9   // 90% 使用量触发停止
+DIMINISHING_THRESHOLD = 500  // 每次增量 &lt; 500 token 视为收益递减
+
+// 决策逻辑：
+if (turnTokens &lt; budget * 0.9 &amp;&amp; !isDiminishing)
+  → action: 'continue'（注入 nudge 消息附带使用量信息）
+else
+  → action: 'stop'
+
+// 收益递减检测：
+diminishingReturns = (continuationCount >= 3 &amp;&amp; delta &lt; 500)
+// 连续 3 次每次增量都不到 500 token → 模型已经没什么可输出了 → 停止</code></pre>
+
+<h3>Agent 循环状态机图</h3>
+<pre class="mermaid">
+stateDiagram-v2
+    direction TB
+    [*] --> 上下文预处理
+    state "上下文预处理" as 上下文预处理 {
+        [*] --> 历史裁剪
+        历史裁剪 --> 微压缩
+        微压缩 --> 上下文折叠
+        上下文折叠 --> 自动压缩
+        自动压缩 --> 构建提示词
+    }
+    上下文预处理 --> API调用
+    state "API 调用（流式）" as API调用 {
+        [*] --> 流式输出Token
+        流式输出Token --> 检测到工具调用: tool_use
+        检测到工具调用 --> 流式执行
+        流式输出Token --> 流式结束: end_turn
+    }
+    API调用 --> 工具执行
+    state "工具执行" as 工具执行 {
+        [*] --> 分区
+        分区 --> 并发批次: 安全工具
+        分区 --> 串行批次: 不安全工具
+        并发批次 --> 收集结果
+        串行批次 --> 收集结果
+    }
+    工具执行 --> 停止钩子
+    停止钩子 --> 转移决策
+    state "转移决策" as 转移决策 {
+        [*] --> 检查终止条件
+        检查终止条件 --> 终止
+        检查终止条件 --> 继续
+        state "继续路径" as 继续 {
+            正常下一轮: 工具结果反馈
+            输出token恢复: 重试max3次
+            响应式压缩: PTL413恢复
+            Token预算继续: 预算余量
+        }
+    }
+    转移决策 --> 上下文预处理: 继续循环
+    转移决策 --> [*]: 终止
+</pre>
+<div class="note">
+<strong>状态机运转逻辑</strong>：每轮循环从上下文预处理开始，按 snip → microcompact → contextCollapse → autocompact 四级压缩策略依次释放 token 空间，确保不超出 context window。<br><br>
+<strong>流式执行是核心优化</strong>：API 调用采用流式输出，模型生成 tool_use block 的瞬间就开始执行工具（不等完整响应）。安全工具（只读操作）可并发执行，不安全工具（写操作）串行执行。<br><br>
+<strong>状态转移有 7 条 continue 路径</strong>：正常的 <code>next_turn</code>（工具结果反馈）最常见；<code>max_output_tokens_escalate</code> 从 8K 升到 64K；<code>reactive_compact_retry</code> 处理 PTL 413；<code>stop_hook_blocking</code> 把钩子错误注入重试。所有路径都受 <code>hasAttemptedReactiveCompact</code> 护栏保护，防止无限循环。<br><br>
+<strong>终止有 10 种原因</strong>：最常见是 <code>completed</code>（Claude 正常结束）和 <code>max_turns</code>（达到轮数上限）。PTL 恢复策略耗尽、用户中断、停止钩子阻止等都是终止条件。
+</div>
+
+<div class="nav-link">
+  <a href="ch02.html">&larr; 上一章：启动流程</a>
+  <a href="ch04.html">下一章：会话运行时 &rarr;</a>
+</div>
+
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'dark',themeVariables:{darkMode:true,background:'#161b22',primaryColor:'#1f3a5f',primaryTextColor:'#e6edf3',primaryBorderColor:'#58a6ff',lineColor:'#58a6ff',secondaryColor:'#3b2e1a',tertiaryColor:'#2a1f3a',fontFamily:'-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,Helvetica,Arial,sans-serif',fontSize:'14px'},flowchart:{curve:'basis',useMaxWidth:true,htmlLabels:true,padding:15},stateDiagram:{useMaxWidth:true}});
+</script>
+</body>
+</html>

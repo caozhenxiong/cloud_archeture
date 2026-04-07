@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>二、启动流程</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>二、启动流程</h1>
+
+<h3>2.1 CLI 入口分发 (<code>entrypoints/cli.tsx</code>)</h3>
+<p>启动第一步是<strong>快速路由</strong>——根据命令行参数，在加载任何重模块之前就决定走哪条路径：</p>
+<table><tr><th>快速路径</th><th>做什么</th></tr>
+<tr><td><code>--version</code></td><td>输出版本号，零 import，立即退出</td></tr>
+<tr><td><code>--daemon-worker</code></td><td>导入 daemon worker 注册表分发</td></tr>
+<tr><td><code>remote-control</code> / <code>rc</code></td><td>检查认证 → 等待 GrowthBook → 检查策略限制 → 跑 bridgeMain</td></tr>
+<tr><td><code>daemon</code> / <code>ps</code> / <code>logs</code> / <code>attach</code></td><td>后台会话管理命令</td></tr>
+<tr><td><code>new</code> / <code>list</code> / <code>reply</code></td><td>模板任务系统</td></tr>
+<tr><td><code>--worktree --tmux</code></td><td>Tmux + worktree 优化路径</td></tr>
+<tr><td>默认</td><td>捕获早期输入 → 动态 <code>import</code> main.tsx → 调用 <code>cliMain()</code></td></tr></table>
+<p><strong>核心设计</strong>：所有重模块都用 <code>await import()</code> 延迟加载，<code>feature()</code> 做编译时死代码消除。</p>
+
+<h3>2.2 初始化 (<code>entrypoints/init.ts</code>)</h3>
+<p>通过 <code>memoize()</code> 保证只运行一次：</p>
+<pre><code>配置验证（enableConfigs）
+  → 安全环境变量 + CA 证书（必须在 TLS 之前）
+  → 优雅关闭注册（setupGracefulShutdown）
+  → 遥测初始化（分信任前/后两阶段）
+  → OAuth 缓存（异步，不阻塞）
+  → IDE 检测（异步，填充缓存）
+  → Git 检测（异步，用于 PR 关联）
+  → 远程设置 / 策略限制加载
+  → mTLS 配置 → HTTP 代理 → API 预连接（与后续处理时间重叠）
+  → Windows Git Bash / LSP 清理 / 团队清理注册</code></pre>
+<p><strong>遥测初始化分两阶段</strong>：</p>
+<ul>
+<li>信任前：SDK + beta tracing 的 eager init（非阻塞）</li>
+<li>信任后：等远程设置加载完毕 → 完整环境变量应用 → OpenTelemetry 初始化</li>
+</ul>
+
+<h3>2.3 主编排 (<code>main.tsx</code>)</h3>
+<p>在 import 加载期间并行预取（MDM 读取、钥匙串读取），然后：</p>
+<pre><code>启动性能分析
+  → 调试检测（外部 build 检测到调试器则 process.exit(1)）
+  → 版本迁移（runMigrations）
+  → 条件 Git 预取（信任检查通过后才执行）
+  → Settings 早期加载（解析 --settings / --setting-sources 参数）
+  → 入口点分类（MCP / action / sdk-cli / cli）
+  → 首次渲染后延迟预取（用户上下文、MCP URL、模型能力、变更检测器）</code></pre>
+
+<h3>启动流程全景图</h3>
+<pre class="mermaid">
+flowchart TB
+    subgraph S1["阶段 1: CLI 分发"]
+        A1["cli.tsx 入口"] --> A2{"快速路径?"}
+        A2 -->|"--version"| A3["输出版本号并退出（零 import）"]
+        A2 -->|"daemon / bridge / bg"| A4["延迟 import 专用模块"]
+        A2 -->|"默认"| A5["捕获早期输入 → await import main.tsx"]
+    end
+    subgraph S2["阶段 2: 初始化 (init.ts, memoized)"]
+        B1["配置校验"] --> B2["安全环境变量 + CA 证书"]
+        B2 --> B3["优雅关闭注册"]
+        B3 --> B4["分析 / OAuth / IDE / Git 检测（异步）"]
+        B4 --> B5["mTLS + HTTP 代理 + API 预连接"]
+        B5 --> B6["遥测初始化"]
+    end
+    subgraph S3["阶段 3: 主编排 (main.tsx)"]
+        C1["并行预取"] --> C2["调试检测"]
+        C2 --> C3["版本迁移"]
+        C3 --> C4["条件 Git 预取"]
+        C4 --> C5["Settings 早期加载"]
+        C5 --> C6{"执行模式"}
+        C6 --> C7["交互式 TUI"]
+        C6 --> C8["无头 SDK"]
+        C6 --> C9["远程 / Bridge"]
+    end
+    A5 --> B1
+    B6 --> C1
+    style S1 fill:#0d1117,stroke:#58a6ff,color:#e6edf3
+    style S2 fill:#0d1117,stroke:#f78166,color:#e6edf3
+    style S3 fill:#0d1117,stroke:#7ee787,color:#e6edf3
+    style A1 fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style A2 fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style B1 fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style C6 fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+</pre>
+<div class="note">
+<strong>三阶段流水线</strong>：启动过程被精心设计为三个阶段，每阶段都尽可能并行化以缩短冷启动时间。<br><br>
+<strong>阶段 1</strong>：<code>cli.tsx</code> 做最轻量的命令行解析，快速路径（<code>--version</code>、daemon 等）零延迟退出，不加载任何重模块。只有默认路径才会触发 <code>await import(main.tsx)</code>。<br><br>
+<strong>阶段 2</strong>：<code>init.ts</code> 通过 <code>memoize()</code> 保证只执行一次。关键顺序约束：CA 证书必须先于任何 TLS 连接；遥测分两阶段（信任前 eager init + 信任后完整 OTel）。OAuth、IDE 检测、Git 检测都是异步非阻塞的，与 mTLS/代理配置并行。API 预连接在此启动，让 TCP/TLS 握手与后续处理重叠。<br><br>
+<strong>阶段 3</strong>：<code>main.tsx</code> 在 import 期间就开始并行预取（MDM、钥匙串），然后依次完成调试检测、版本迁移、Git 预取、Settings 加载，最后根据参数分流到三种执行模式。首次渲染完成后还会触发延迟预取（用户上下文、MCP URL、模型能力检测）。
+</div>
+
+<div class="nav-link">
+  <a href="ch01.html">&larr; 上一章：总体架构</a>
+  <a href="ch03.html">下一章：核心 Agent 循环 &rarr;</a>
+</div>
+
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'dark',themeVariables:{darkMode:true,background:'#161b22',primaryColor:'#1f3a5f',primaryTextColor:'#e6edf3',primaryBorderColor:'#58a6ff',lineColor:'#58a6ff',secondaryColor:'#3b2e1a',tertiaryColor:'#2a1f3a',fontFamily:'-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,Helvetica,Arial,sans-serif',fontSize:'14px'},flowchart:{curve:'basis',useMaxWidth:true,htmlLabels:true,padding:15}});
+</script>
+</body>
+</html>

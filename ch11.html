@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>十一、MCP 集成</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>十一、MCP 集成</h1>
+
+<h3>11.1 传输层</h3>
+<table><tr><th>传输方式</th><th>场景</th></tr>
+<tr><td><code>stdio</code></td><td>本地子进程工具（最常用）</td></tr>
+<tr><td><code>sse</code> / <code>sse-ide</code></td><td>Server-Sent Events</td></tr>
+<tr><td><code>http</code></td><td>REST 端点</td></tr>
+<tr><td><code>ws</code> / <code>ws-ide</code></td><td>WebSocket</td></tr>
+<tr><td><code>sdk</code></td><td>内部 SDK 传输</td></tr></table>
+
+<h3>11.2 认证</h3>
+<ul>
+<li><code>ClaudeAuthProvider</code>：处理 Claude.ai OAuth token 刷新</li>
+<li>XAA（Cross-App Access）：per-server flag，共享 IdP 配置</li>
+<li><code>auth.ts</code>：88KB 的认证模块，处理 token 生命周期、elicitation、step-up</li>
+</ul>
+
+<h3>11.3 工具集成</h3>
+<pre><code>MCP 工具类型：
+  ├── MCPTool                 — 通用 MCP 工具执行器
+  ├── ListMcpResourcesTool    — 资源发现
+  ├── ReadMcpResourceTool     — 资源内容读取
+  ├── createMcpAuthTool       — OAuth 重认证流程
+  └── McpSkill builders       — MCP 暴露的 prompt 注册为 skill</code></pre>
+
+<h3>11.4 AppState 中的 MCP 状态</h3>
+<pre><code>mcp: {
+  clients: MCPServerConnection[]         // 活跃连接
+  tools: Tool[]                          // 动态发现的工具
+  commands: Command[]                    // MCP 提供的 prompt 命令
+  resources: Record&lt;string, Resource[]&gt;  // 每 server 的资源列表
+  pluginReconnectKey: number             // /reload-plugins 触发重连
+}</code></pre>
+
+<h3>11.5 MCP 工具与内置工具的合并规则</h3>
+<div class="note">
+<strong>合并流程</strong>：<code>assembleToolPool()</code> 将 MCP 动态发现的工具与内置工具合并。合并规则：<strong>内置工具优先</strong>——如果 MCP 工具与内置工具同名，内置工具胜出。合并后按名称排序，保持 prompt cache 前缀稳定（工具描述是系统提示的一部分，顺序变化会导致缓存失效）。<br><br>
+<strong>MCP 连接生命周期</strong>：<code>stdio</code> 类型在首次使用时启动子进程，保持长连接直到会话结束或 <code>/reload-plugins</code> 触发重连（通过 <code>pluginReconnectKey</code> 计数器）。<code>sse</code>/<code>ws</code> 类型支持 IDE 模式（<code>sse-ide</code>/<code>ws-ide</code>），由 IDE 侧管理连接。<br><br>
+<strong>认证细节</strong>：<code>auth.ts</code>（88KB）是整个代码库中最大的单文件之一，处理 OAuth 2.0 完整流程（授权码、刷新 token、elicitation 交互式认证、step-up 升级认证）。XAA（Cross-App Access）允许不同 MCP Server 共享同一个 IdP 配置，per-server flag 控制是否启用。
+</div>
+
+<div class="nav-link">
+  <a href="ch10.html">&larr; 上一章：记忆系统</a>
+  <a href="ch12.html">下一章：多 Agent 系统 &rarr;</a>
+</div>
+</body>
+</html>

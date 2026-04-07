@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>八、系统提示构建</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>八、系统提示构建</h1>
+
+<h3>8.1 组装流程</h3>
+<pre><code>fetchSystemPromptParts()
+  ├── getSystemPrompt()              ← 54KB 的 prompts.ts
+  │   ├── 所有注册工具的 prompt() 描述
+  │   ├── 上下文区段（Git、环境、工作目录）
+  │   ├── Feature gate 区段（Thinking、FastMode、ToolSearch）
+  │   └── MCP 工具/命令内联
+  │
+  ├── getUserContext()               ← 环境变量、设置、Git 状态
+  │
+  └── getSystemContext()             ← OS 详情、项目信息、feature flags</code></pre>
+
+<pre class="mermaid">
+flowchart LR
+    subgraph "fetchSystemPromptParts()"
+        direction TB
+        SP["getSystemPrompt()\n（约 54KB）"]
+        SP --> SP1["工具描述"]
+        SP --> SP2["上下文区段\n（Git/环境/工作目录）"]
+        SP --> SP3["Feature Gate 区段"]
+        SP --> SP4["MCP 工具/命令内联"]
+        UC["getUserContext()"]
+        UC --> UC1["环境变量/设置/Git"]
+        SC["getSystemContext()"]
+        SC --> SC1["OS/项目/Flags"]
+    end
+    subgraph "缓存机制"
+        C1["systemPromptSectionCache\n（会话级 Map）"]
+        C4["API Prompt 缓存\n（1h TTL）"]
+        C5["Beta Header 锁定"]
+    end
+    SP --> API["Anthropic API"]
+    UC --> API
+    SC --> API
+    style SP fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style UC fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style SC fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+    style API fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+</pre>
+
+<h3>8.2 缓存策略</h3>
+<ul>
+<li><code>systemPromptSectionCache</code>：session 级别 Map，缓存各区段内容</li>
+<li><code>/clear</code> 和 <code>/compact</code> 重置缓存</li>
+<li>部分区段标记 <code>cacheBreak: true</code> 永不缓存</li>
+<li>API 端使用 prompt caching（1h TTL）</li>
+<li>Beta header 一旦 latch 则不变，保持缓存前缀稳定</li>
+</ul>
+
+<div class="nav-link">
+  <a href="ch07.html">&larr; 上一章：上下文窗口管理</a>
+  <a href="ch09.html">下一章：状态管理与持久化 &rarr;</a>
+</div>
+
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'dark',themeVariables:{darkMode:true,background:'#161b22',primaryColor:'#1f3a5f',primaryTextColor:'#e6edf3',primaryBorderColor:'#58a6ff',lineColor:'#58a6ff',secondaryColor:'#3b2e1a',tertiaryColor:'#2a1f3a',fontFamily:'-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,Helvetica,Arial,sans-serif',fontSize:'14px'},flowchart:{curve:'basis',useMaxWidth:true,htmlLabels:true,padding:15}});
+</script>
+</body>
+</html>

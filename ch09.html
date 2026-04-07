@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>九、状态管理与持久化</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>九、状态管理与持久化</h1>
+
+<h3>9.1 运行时状态（双层架构）</h3>
+
+<h4>全局单例 (<code>bootstrap/state.ts</code>)</h4>
+<p>~400 行，定义 <code>State</code> 类型，100+ getter/setter：</p>
+<table><tr><th>分类</th><th>关键字段</th></tr>
+<tr><td>会话标识</td><td><code>sessionId</code>, <code>sessionSource</code>, <code>parentSessionId</code></td></tr>
+<tr><td>路径</td><td><code>originalCwd</code>, <code>cwd</code>, <code>projectRoot</code>（启动时设置，不变）</td></tr>
+<tr><td>指标</td><td><code>totalCostUSD</code>, <code>totalAPIDuration</code>, <code>modelUsage</code>, <code>totalLinesAdded/Removed</code></td></tr>
+<tr><td>模型</td><td><code>mainLoopModelOverride</code>, <code>initialMainLoopModel</code>, <code>modelStrings</code></td></tr>
+<tr><td>认证</td><td><code>sessionIngressToken</code>, <code>oauthTokenFromFd</code>, <code>apiKeyFromFd</code></td></tr>
+<tr><td>Feature Latch</td><td><code>promptCache1hAllowlist</code>, <code>afkModeHeaderLatched</code>, <code>fastModeHeaderLatched</code></td></tr>
+<tr><td>遥测</td><td><code>meter</code>, <code>sessionCounter</code>, <code>locCounter</code>, <code>prCounter</code></td></tr></table>
+
+<h4>AppState 响应式 Store (<code>state/AppStateStore.ts</code>)</h4>
+<p><code>DeepImmutable</code> 类型的响应式 store：</p>
+<table><tr><th>分类</th><th>字段</th></tr>
+<tr><td>设置 &amp; 模型</td><td><code>settings</code>, <code>mainLoopModel</code>, <code>mainLoopModelForSession</code></td></tr>
+<tr><td>权限</td><td><code>toolPermissionContext</code>（含 mode、additionalWorkingDirectories）</td></tr>
+<tr><td>远程/Bridge</td><td><code>remoteSessionUrl</code>, <code>remoteConnectionStatus</code>, <code>replBridgeEnabled</code></td></tr>
+<tr><td>MCP</td><td><code>mcp.clients</code>, <code>mcp.tools</code>, <code>mcp.commands</code>, <code>mcp.resources</code></td></tr>
+<tr><td>任务 &amp; 团队</td><td><code>tasks</code>（TaskState[]）, <code>agentNameRegistry</code>（Map）</td></tr>
+<tr><td>UI</td><td><code>expandedView</code>, <code>footerSelection</code>, <code>thinkingEnabled</code></td></tr></table>
+<p><code>onChange</code> hook 拦截 <code>toolPermissionContext.mode</code> 变化，同步到 CCR external_metadata。</p>
+
+<h3>9.2 会话持久化（JSONL Transcript）</h3>
+<pre><code>位置：~/.claude/sessions/{projectId}/{sessionId}.jsonl</code></pre>
+<ul>
+<li>逐行 JSON 序列化</li>
+<li>用 <code>parentUuid</code> 链接消息链</li>
+<li>内容类型：用户/助手/附件/系统消息 + 压缩边界 + 内容替换记录</li>
+<li><code>isTranscriptMessage()</code> 是持久化资格的唯一判定函数</li>
+<li><code>/resume</code> 可从 JSONL 恢复历史会话（通过 <code>readTranscriptForLoad</code> 优化尾部读取）</li>
+</ul>
+
+<h3>9.3 命令历史 (<code>history.ts</code>)</h3>
+<pre><code>位置：~/.claude/history.jsonl</code></pre>
+<ul>
+<li>全局共享（跨会话）</li>
+<li>小内容（&lt; 1024 字符）内联存储</li>
+<li>大内容通过 <code>contentHash</code> 引用 paste store</li>
+</ul>
+
+<h3>状态与持久化架构图</h3>
+<pre class="mermaid">
+flowchart TB
+    subgraph "运行时状态"
+        BS["bootstrap/state.ts\n（全局单例，100+ getter）"]
+        AS["AppStateStore\n（DeepImmutable，响应式）"]
+        AS --> HOOK["onChange → 同步 CCR"]
+    end
+    subgraph "持久化"
+        P1["JSONL 会话记录\n~/.claude/sessions/"]
+        P2["命令历史\n~/.claude/history.jsonl"]
+        P3["记忆文件\n~/.claude/projects/{slug}/memory/"]
+        P4["费用追踪\n按会话按模型统计"]
+    end
+    AS --> P1
+    BS --> P4
+    style BS fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style AS fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style P1 fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style P3 fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+</pre>
+<div class="note">
+<strong>双层运行时状态</strong>：<code>bootstrap/state.ts</code> 是全局单例（约 400 行，100+ getter/setter），存储启动后不变的信息（sessionId、路径、认证 token）和累积指标（费用、代码行数、API 耗时）。<code>AppStateStore</code> 是 DeepImmutable 响应式 store，存储运行时动态变化的状态（settings、权限模式、MCP 连接、任务列表），<code>onChange</code> 钩子自动同步权限模式变化到 CCR external_metadata。<br><br>
+<strong>持久化策略</strong>：会话记录采用 JSONL 格式（逐行 JSON，追加写入，不修改历史），用 <code>parentUuid</code> 形成消息链，<code>/resume</code> 通过 <code>readTranscriptForLoad</code> 优化尾部读取来恢复会话。命令历史全局共享，小内容（&lt;1024 字符）内联，大内容用 contentHash 引用 paste store。费用按会话和模型维度追踪。
+</div>
+
+<div class="nav-link">
+  <a href="ch08.html">&larr; 上一章：系统提示构建</a>
+  <a href="ch10.html">下一章：记忆系统 &rarr;</a>
+</div>
+
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'dark',themeVariables:{darkMode:true,background:'#161b22',primaryColor:'#1f3a5f',primaryTextColor:'#e6edf3',primaryBorderColor:'#58a6ff',lineColor:'#58a6ff',secondaryColor:'#3b2e1a',tertiaryColor:'#2a1f3a',fontFamily:'-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,Helvetica,Arial,sans-serif',fontSize:'14px'},flowchart:{curve:'basis',useMaxWidth:true,htmlLabels:true,padding:15}});
+</script>
+</body>
+</html>

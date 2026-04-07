@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>二十二、Java 复刻：Server 服务端版方案</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>二十二、Java 复刻：Server 服务端版方案（JClaude Server）</h1>
+<blockquote>多用户 AI Agent 服务，Spring Boot + WebSocket 流式推送，PostgreSQL 持久化，Docker 部署。</blockquote>
+
+<h2>与 CLI 版的核心区别</h2>
+<ul>
+<li>CLI 版是单用户单进程，服务端是<strong>多用户并发会话</strong></li>
+<li>CLI 版用终端 TUI，服务端提供 <strong>REST + WebSocket API</strong>，前端自由选型</li>
+<li>CLI 版权限靠终端提示，服务端靠<strong>用户权限体系 + WebSocket 审批队列</strong></li>
+<li>服务端需要<strong>会话隔离、限流计费、监控告警</strong></li>
+</ul>
+
+<h2>技术栈</h2>
+<table>
+<tr><th>维度</th><th>选型</th><th>理由</th></tr>
+<tr><td>JDK</td><td><strong>21 LTS</strong></td><td>虚拟线程支撑万级并发 Agent 会话</td></tr>
+<tr><td>构建</td><td><strong>Maven 3.9+</strong></td><td>多模块支持成熟</td></tr>
+<tr><td>Web 框架</td><td><strong>Spring Boot 3.3 + WebFlux</strong></td><td>响应式 HTTP/WebSocket，虚拟线程集成</td></tr>
+<tr><td>流式推送</td><td><strong>Spring WebSocket + STOMP</strong></td><td>Agent 流式输出实时推送给前端</td></tr>
+<tr><td>HTTP 客户端</td><td><strong>WebClient（Spring）</strong></td><td>非阻塞，支持 SSE 流式消费 LLM 响应</td></tr>
+<tr><td>JSON</td><td><strong>Jackson 2.17</strong></td><td>Spring 默认，流式解析</td></tr>
+<tr><td>数据库</td><td><strong>PostgreSQL + MyBatis-Plus</strong></td><td>用户、会话、消息、权限持久化</td></tr>
+<tr><td>缓存</td><td><strong>Redis</strong></td><td>会话状态缓存、限流计数器、分布式锁</td></tr>
+<tr><td>认证</td><td><strong>Spring Security + JWT</strong></td><td>用户认证、API Key 管理</td></tr>
+<tr><td>监控</td><td><strong>Micrometer + Prometheus</strong></td><td>Agent 会话指标、token 消耗统计</td></tr>
+<tr><td>测试</td><td><strong>JUnit 5 + Mockito 5 + Testcontainers</strong></td><td>含 PostgreSQL/Redis 集成测试</td></tr>
+<tr><td>文档</td><td><strong>SpringDoc OpenAPI</strong></td><td>自动生成 API 文档</td></tr>
+</table>
+
+<h2>Maven 多模块结构</h2>
+<pre><code>jclaude-server/
+├── pom.xml                        # 父 POM
+├── jclaude-common/                # 公共工具类、异常、事件定义
+├── jclaude-api/                   # 模块 1: LLM API 协议层
+│   └── model/                     #   Anthropic + OpenAI 数据模型
+│   └── client/                    #   LlmClient 接口 + 双实现（Reactor Flux）
+│   └── streaming/                 #   SSE 流式事件定义与解析
+├── jclaude-core/                  # 模块 2: 核心引擎（与 CLI 版完全相同）
+│   └── engine/                    #   QueryEngine, AgentLoop 状态机
+│   └── context/                   #   四层上下文压缩
+│   └── prompt/                    #   系统提示构建
+│   └── message/                   #   消息规范化
+│   └── state/                     #   运行时状态管理
+├── jclaude-tool/                  # 模块 3: 工具系统（与 CLI 版完全相同）
+│   └── spi/                       #   Tool SPI 接口
+│   └── builtin/                   #   12+ 内置工具
+│   └── orchestration/             #   工具编排（并发分区）
+│   └── executor/                  #   流式工具执行器
+│   └── permission/                #   权限系统
+│   └── sandbox/                   #   沙箱
+├── jclaude-mcp/                   # 模块 4: MCP 协议（与 CLI 版完全相同）
+├── jclaude-agent/                 # 模块 5: 多 Agent（与 CLI 版完全相同）
+├── jclaude-memory/                # 模块 6: 持久化与记忆（DB 版）
+│   └── persistence/               #   会话消息 DB 持久化
+│   └── memory/                    #   记忆系统（DB 版，替代 MEMORY.md 文件）
+│   └── recall/                    #   语义召回（sideQuery）
+├── jclaude-server/                # 模块 7: Web 服务层 ★ Server 独有
+│   └── controller/                #   REST API
+│   └── websocket/                 #   WebSocket 流式推送 + 审批
+│   └── security/                  #   JWT 认证 + API Key
+│   └── ratelimit/                 #   Redis 限流
+│   └── billing/                   #   token 计费
+│   └── monitor/                   #   Prometheus 指标
+│   └── workspace/                 #   工作目录隔离
+│   └── config/                    #   Spring 配置类
+├── jclaude-admin/                 # 模块 8: 管理后台 ★ Server 独有
+│   └── controller/                #   用户管理、模型配置、权限规则 CRUD
+│   └── dashboard/                 #   会话监控、费用统计
+└── docker/                        # Docker 部署 ★ Server 独有
+    └── Dockerfile
+    └── docker-compose.yml</code></pre>
+
+<h2>服务端特有接口设计</h2>
+
+<h3>LLM 客户端（Reactor 适配）</h3>
+<pre><code>public sealed interface LlmClient permits AnthropicClient, OpenAiCompatibleClient {
+    Flux&lt;StreamEvent&gt; streamChat(ChatRequest request);  // Reactor Flux（非阻塞）
+    Mono&lt;ChatResponse&gt; chat(ChatRequest request);
+    Mono&lt;List&lt;ModelInfo&gt;&gt; listModels();
+}
+
+// AgentLoop 也改为返回 Flux
+public Flux&lt;AgentEvent&gt; run(SessionContext session, String userMessage) { ... }</code></pre>
+
+<h3>会话管理</h3>
+<pre><code>public class SessionContext {
+    private final String sessionId;
+    private final String userId;
+    private final LlmClient llmClient;
+    private final List&lt;Message&gt; messages;
+    private final ContextWindowManager contextMgr;
+    private final PermissionManager permMgr;
+    private final Path workingDirectory;          // 隔离的工作目录
+    private final TokenBudget budget;
+}
+
+@Service
+public class SessionManager {
+    private final ConcurrentMap&lt;String, SessionContext&gt; activeSessions;
+
+    public SessionContext createSession(String userId, SessionConfig config) { ... }
+    public void destroySession(String sessionId) { ... }
+    public SessionContext resumeSession(String sessionId) { ... }
+    public List&lt;SessionSummary&gt; listUserSessions(String userId) { ... }
+}</code></pre>
+
+<h3>REST API</h3>
+<pre><code>@RestController
+@RequestMapping("/api/v1")
+public class AgentController {
+    POST   /sessions                → createSession(config)
+    POST   /sessions/{id}/messages  → sendMessage(content)
+    GET    /sessions/{id}/messages  → getMessages(offset, limit)
+    POST   /sessions/{id}/resume   → resumeSession()
+    DELETE /sessions/{id}          → closeSession()
+    GET    /models                  → listModels()
+    GET    /tools                   → listTools()
+}</code></pre>
+
+<h3>WebSocket 协议</h3>
+<pre><code>// 客户端连接: ws://host/ws/sessions/{id}
+
+// 服务端推送事件：
+{ type: "text_delta",        content: "我来帮你..." }
+{ type: "tool_use",          tool: "Bash", input: {command: "ls"} }
+{ type: "tool_result",       content: "file1.txt\nfile2.txt" }
+{ type: "permission_request", tool: "Edit", input: {...}, requestId: "xxx" }
+{ type: "agent_complete",    reason: "end_turn" }
+{ type: "error",             message: "..." }
+{ type: "compact_notice",    freedTokens: 50000 }
+
+// 客户端发送：
+{ type: "message",            content: "帮我改一下这个文件" }
+{ type: "permission_response", requestId: "xxx", approved: true }
+{ type: "interrupt" }         // 对应 CLI 的 Ctrl+C</code></pre>
+
+<h3>工作目录隔离</h3>
+<pre><code>@Service
+public class WorkspaceManager {
+    // /data/workspaces/{userId}/{sessionId}/
+    public Path allocateWorkspace(String userId, String sessionId) { ... }
+    public void cleanupWorkspace(String sessionId) { ... }
+    public void cloneRepository(String sessionId, String gitUrl) { ... }
+}</code></pre>
+
+<h3>计费与限流</h3>
+<pre><code>@Service
+public class BillingService {
+    void recordUsage(String userId, String sessionId, TokenUsage usage);
+    UserQuota getUserQuota(String userId);
+    boolean isWithinBudget(String userId, int estimatedTokens);
+}
+
+@Service
+public class RateLimiter {
+    boolean allowRequest(String userId);        // 请求数/分钟
+    boolean allowTokens(String userId, int n);  // token 数/小时
+}</code></pre>
+
+<h2>数据库设计</h2>
+<pre><code>-- 用户表
+CREATE TABLE users (
+    id                   BIGSERIAL PRIMARY KEY,
+    username             VARCHAR(64) UNIQUE NOT NULL,
+    api_key              VARCHAR(128) UNIQUE,
+    quota_tokens_per_day BIGINT DEFAULT 1000000,
+    created_at           TIMESTAMP DEFAULT NOW()
+);
+
+-- 会话表
+CREATE TABLE sessions (
+    id                  VARCHAR(36) PRIMARY KEY,
+    user_id             BIGINT REFERENCES users(id),
+    model               VARCHAR(64),
+    provider            VARCHAR(16),         -- anthropic / openai
+    status              VARCHAR(16) DEFAULT 'active',
+    workspace           VARCHAR(512),
+    total_input_tokens  BIGINT DEFAULT 0,
+    total_output_tokens BIGINT DEFAULT 0,
+    total_cost_usd      DECIMAL(10,4) DEFAULT 0,
+    created_at          TIMESTAMP DEFAULT NOW(),
+    updated_at          TIMESTAMP DEFAULT NOW()
+);
+
+-- 消息表（替代 JSONL）
+CREATE TABLE messages (
+    id          BIGSERIAL PRIMARY KEY,
+    session_id  VARCHAR(36) REFERENCES sessions(id),
+    parent_uuid VARCHAR(36),
+    role        VARCHAR(16),
+    content     JSONB,
+    metadata    JSONB,
+    created_at  TIMESTAMP DEFAULT NOW()
+);
+CREATE INDEX idx_messages_session ON messages(session_id, id);
+
+-- 记忆表（替代 MEMORY.md 文件）
+CREATE TABLE memories (
+    id          BIGSERIAL PRIMARY KEY,
+    user_id     BIGINT REFERENCES users(id),
+    project_id  VARCHAR(256),
+    name        VARCHAR(128),
+    description TEXT,
+    type        VARCHAR(16),
+    content     TEXT,
+    created_at  TIMESTAMP DEFAULT NOW(),
+    updated_at  TIMESTAMP DEFAULT NOW()
+);
+
+-- 权限规则表
+CREATE TABLE permission_rules (
+    id          BIGSERIAL PRIMARY KEY,
+    user_id     BIGINT REFERENCES users(id),
+    project_id  VARCHAR(256),
+    tool_name   VARCHAR(64),
+    action      VARCHAR(8),        -- allow / deny / ask
+    pattern     VARCHAR(512),
+    priority    INT,
+    created_at  TIMESTAMP DEFAULT NOW()
+);
+
+-- Token 使用记录
+CREATE TABLE token_usage (
+    id            BIGSERIAL PRIMARY KEY,
+    user_id       BIGINT REFERENCES users(id),
+    session_id    VARCHAR(36),
+    model         VARCHAR(64),
+    input_tokens  INT,
+    output_tokens INT,
+    cost_usd      DECIMAL(10,6),
+    created_at    TIMESTAMP DEFAULT NOW()
+);
+CREATE INDEX idx_usage_user_date ON token_usage(user_id, created_at);</code></pre>
+
+<h2>关键架构决策</h2>
+
+<h3>1. 会话隔离模型</h3>
+<pre><code>每个用户会话 = 一个虚拟线程 + 独立 SessionContext
+                ├── 独立的 AgentLoop 实例
+                ├── 独立的 ContextWindowManager
+                ├── 独立的工作目录 /data/workspaces/{userId}/{sessionId}/
+                └── 独立的消息历史（DB）
+
+虚拟线程内存 ~1KB vs 平台线程 ~1MB → 单机支撑万级并发会话</code></pre>
+
+<h3>2. 权限审批（Server vs CLI 核心差异）</h3>
+<pre><code>CLI 版：终端弹出 y/n → 阻塞等待
+Server 版：
+  1. Agent 循环遇到需要审批的工具 → 暂停循环
+  2. WebSocket 推送 permission_request 给前端
+  3. 前端展示审批弹窗
+  4. 用户点击允许/拒绝 → WebSocket 回传 permission_response
+  5. Agent 循环收到响应 → 继续/跳过
+  实现：CompletableFuture + 虚拟线程 await（超时 60 秒默认拒绝）</code></pre>
+
+<h2>实现顺序（6 个 Milestone）</h2>
+
+<h3>M1: 最小可用服务（~25 天）</h3>
+<ol>
+<li><strong>jclaude-common</strong>（2天）</li>
+<li><strong>jclaude-api</strong>（4天）：双协议客户端 + SSE 解析</li>
+<li><strong>jclaude-core</strong>（8-10天）：AgentLoop 骨架</li>
+<li><strong>jclaude-tool</strong>（6-8天）：Bash + Read + Write + 简单权限</li>
+<li><strong>jclaude-server</strong>（5天）：Spring Boot + REST + WebSocket</li>
+</ol>
+<p><strong>交付</strong>：POST 创建会话 → WebSocket 连接 → 发消息 → 流式收到回复</p>
+
+<h3>M2: 持久化 + 工具完善（+12 天）</h3>
+<p>数据库 + EditTool + GlobTool + GrepTool + 记忆系统 + 权限完善</p>
+
+<h3>M3: 长对话 + 运维（+10 天）</h3>
+<p>四层压缩 + AgentLoop 完善 + Prometheus 监控 + Redis 限流计费</p>
+
+<h3>M4: MCP 集成（+7 天）</h3>
+<p>StdioTransport + SseTransport + 工具发现合并</p>
+
+<h3>M5: 多 Agent（+10 天）</h3>
+<p>LocalAgent + InProcessTeammate + AgentCoordinator</p>
+
+<h3>M6: 管理后台 + Docker（+8 天）</h3>
+<p>Admin API + 会话监控 + Dockerfile + docker-compose</p>
+
+<h2>工作量估算</h2>
+<table>
+<tr><th>模块</th><th>行数</th><th>天数</th></tr>
+<tr><td>jclaude-common</td><td>800</td><td>2</td></tr>
+<tr><td>jclaude-api</td><td>2,500-3,000</td><td>4</td></tr>
+<tr><td>jclaude-core</td><td>4,000-5,000</td><td>10</td></tr>
+<tr><td>jclaude-tool</td><td>5,000-6,000</td><td>12</td></tr>
+<tr><td>jclaude-mcp</td><td>2,500-3,000</td><td>7</td></tr>
+<tr><td>jclaude-agent</td><td>2,000-2,500</td><td>7</td></tr>
+<tr><td>jclaude-memory</td><td>2,000-2,500</td><td>4</td></tr>
+<tr><td>jclaude-server</td><td>4,000-5,000</td><td>10</td></tr>
+<tr><td>jclaude-admin</td><td>2,000-3,000</td><td>5</td></tr>
+<tr><td>数据库 + Docker</td><td>800</td><td>4</td></tr>
+<tr><td><strong>总计</strong></td><td><strong>~29,000</strong></td><td><strong>~65 天</strong></td></tr>
+</table>
+
+<h2>风险与应对</h2>
+<table>
+<tr><th>风险</th><th>难度</th><th>应对</th></tr>
+<tr><td>AgentLoop 状态机复杂度</td><td>极高</td><td>先跑通 NEXT_TURN + END_TURN，逐步添加</td></tr>
+<tr><td>WebSocket 权限审批异步等待</td><td>高</td><td>CompletableFuture + 虚拟线程 + 60 秒超时</td></tr>
+<tr><td>多用户会话隔离</td><td>高</td><td>每会话独立 SessionContext + 工作目录隔离</td></tr>
+<tr><td>流式工具执行时序</td><td>高</td><td>Jackson 增量解析 + Flux 背压</td></tr>
+<tr><td>文件系统沙箱安全性</td><td>高</td><td>工作目录白名单 + Docker 容器隔离</td></tr>
+<tr><td>四层上下文压缩</td><td>高</td><td>前期截断兜底，M3 完善</td></tr>
+<tr><td>双 API 协议差异</td><td>中</td><td>统一数据模型，Client 内部转换</td></tr>
+</table>
+
+<h2>验证方案</h2>
+<ul>
+<li><strong>M1</strong>：<code>curl POST /sessions</code> → WebSocket 连接 → 发消息 → 流式收到 Bash 执行结果</li>
+<li><strong>M2</strong>：Edit 文件 → 关闭会话 → <code>POST /sessions/{id}/resume</code> 恢复</li>
+<li><strong>M3</strong>：200+ 轮对话 → Prometheus 面板观察压缩 → 无 PTL 错误</li>
+<li><strong>M4</strong>：Playwright MCP → Agent 自动测试网页</li>
+<li><strong>M5</strong>：三 Agent 协作开发小应用</li>
+<li><strong>M6</strong>：管理后台查看用户、会话、费用</li>
+</ul>
+<pre><code># application.yml 配置
+jclaude:
+  provider: openai                    # 或 anthropic
+  base-url: http://192.168.1.5:3005/v1
+  model: qwen3-coder:30b
+  api-key: sk-xxx
+
+# Docker 一键启动
+docker-compose up -d   # PostgreSQL + Redis + JClaude Server</code></pre>
+
+<div class="nav-link">
+  <a href="ch21.html">&larr; 上一章：CLI 客户端版方案</a>
+  <a href="ch23.html">下一章：CLI vs Server 对比 &rarr;</a>
+</div>
+</body>
+</html>

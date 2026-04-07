@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Claude Code 完整工作原理</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--bd:#30363d;--t:#e6edf3;--tm:#8b949e;--a:#58a6ff;--a2:#f78166;--a3:#7ee787;--a4:#d2a8ff}
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:var(--bg);color:var(--t);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',Helvetica,Arial,sans-serif;display:flex;height:100vh;overflow:hidden}
+nav{width:280px;min-width:280px;background:var(--card);border-right:1px solid var(--bd);padding:1.5rem 0;overflow-y:auto;display:flex;flex-direction:column}
+nav h1{font-size:1.1rem;color:var(--a);padding:0 1.2rem 1rem;border-bottom:1px solid var(--bd);margin-bottom:.5rem}
+nav .subtitle{color:var(--tm);font-size:.75rem;padding:0 1.2rem .8rem}
+nav a{display:block;padding:.5rem 1.2rem;color:var(--t);text-decoration:none;font-size:.9rem;border-left:3px solid transparent;transition:all .15s}
+nav a:hover{background:rgba(88,166,255,.08);color:var(--a)}
+nav a.active{border-left-color:var(--a);background:rgba(88,166,255,.12);color:var(--a)}
+nav a .num{color:var(--tm);font-size:.8rem;margin-right:.5rem}
+main{flex:1;overflow:hidden}
+iframe{width:100%;height:100%;border:none;background:var(--bg)}
+.group-label{color:var(--a2);font-size:.75rem;font-weight:600;text-transform:uppercase;padding:.8rem 1.2rem .3rem;letter-spacing:.05em}
+</style>
+</head>
+<body>
+<nav>
+  <h1>Claude Code 架构解析</h1>
+  <p class="subtitle">源码提取自 npm 包 source map</p>
+
+  <div class="group-label">入口与启动</div>
+  <a href="ch01.html" target="content" class="active"><span class="num">01</span>总体架构</a>
+  <a href="ch02.html" target="content"><span class="num">02</span>启动流程</a>
+
+  <div class="group-label">核心运行时</div>
+  <a href="ch03.html" target="content"><span class="num">03</span>核心 Agent 循环</a>
+  <a href="ch04.html" target="content"><span class="num">04</span>会话运行时</a>
+
+  <div class="group-label">工具与权限</div>
+  <a href="ch05.html" target="content"><span class="num">05</span>工具系统</a>
+  <a href="ch06.html" target="content"><span class="num">06</span>权限系统</a>
+
+  <div class="group-label">上下文与提示</div>
+  <a href="ch07.html" target="content"><span class="num">07</span>上下文窗口管理</a>
+  <a href="ch08.html" target="content"><span class="num">08</span>系统提示构建</a>
+
+  <div class="group-label">持久化</div>
+  <a href="ch09.html" target="content"><span class="num">09</span>状态管理与持久化</a>
+  <a href="ch10.html" target="content"><span class="num">10</span>记忆系统</a>
+
+  <div class="group-label">集成与扩展</div>
+  <a href="ch11.html" target="content"><span class="num">11</span>MCP 集成</a>
+  <a href="ch12.html" target="content"><span class="num">12</span>多 Agent 系统</a>
+  <a href="ch13.html" target="content"><span class="num">13</span>Skill 系统</a>
+
+  <div class="group-label">运维与设计</div>
+  <a href="ch14.html" target="content"><span class="num">14</span>停止钩子</a>
+  <a href="ch15.html" target="content"><span class="num">15</span>Feature Gates</a>
+  <a href="ch16.html" target="content"><span class="num">16</span>关键设计原则</a>
+  <a href="ch17.html" target="content"><span class="num">17</span>数据流全景</a>
+
+  <div class="group-label">深度解析</div>
+  <a href="ch18.html" target="content"><span class="num">18</span>请求组装全链路</a>
+  <a href="ch19.html" target="content"><span class="num">19</span>代码读写机制</a>
+
+  <div class="group-label">实战案例</div>
+  <a href="ch20.html" target="content"><span class="num">20</span>长时运行 Harness 设计</a>
+
+  <div class="group-label">Java 复刻方案</div>
+  <a href="ch21.html" target="content"><span class="num">21</span>CLI 客户端版方案</a>
+  <a href="ch22.html" target="content"><span class="num">22</span>Server 服务端版方案</a>
+  <a href="ch23.html" target="content"><span class="num">23</span>CLI vs Server 对比</a>
+</nav>
+<main>
+  <iframe name="content" src="ch01.html"></iframe>
+</main>
+<script>
+document.querySelectorAll('nav a[href]').forEach(a=>{
+  a.addEventListener('click',()=>{
+    document.querySelectorAll('nav a').forEach(x=>x.classList.remove('active'));
+    a.classList.add('active');
+  });
+});
+</script>
+</body>
+</html>

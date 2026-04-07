@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>十六、关键设计原则</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>十六、关键设计原则</h1>
+
+<ol>
+<li><strong>分层启动</strong>：cli.tsx → main.tsx → init.ts，每层用 <code>await import()</code> 延迟加载重模块</li>
+<li><strong>并行预取</strong>：MDM、钥匙串、API 预连接、Git 上下文在 import 期间并行执行</li>
+<li><strong>流式工具执行</strong>：工具在模型流式输出时就开始跑，不等完整响应</li>
+<li><strong>纵深防御</strong>：权限规则 + 分类器 + 沙箱 + 钩子，四层安全</li>
+<li><strong>缓存优先</strong>：system prompt 区段缓存、API prompt cache、beta header latch</li>
+<li><strong>优雅降级</strong>：压缩失败有熔断器（3 次）、模型回退、PTL 重试截断</li>
+<li><strong>Feature Gate 编译时消除</strong>：<code>feature()</code> 控制的代码在外部 build 中完全不存在</li>
+<li><strong>函数式状态机</strong>：query loop 每次迭代不可变（除 State 对象），7 个 continue 点对应恢复/重试路径</li>
+<li><strong>防无限循环</strong>：<code>hasAttemptedReactiveCompact</code> 护栏在所有恢复路径中保留</li>
+<li><strong>Token 预算自停止</strong>：检测收益递减（连续 3 次增量 &lt; 500 token）后自适应提前停止</li>
+</ol>
+
+<h3>设计原则详解</h3>
+<div class="note">
+<strong>为什么分层启动？</strong> CLI 工具的冷启动时间直接影响用户体验。<code>--version</code> 如果也要加载全部模块，用户会感到明显延迟。通过快速路由 + 延迟 import，轻量命令毫秒级返回，完整启动也因并行预取而缩短。<br><br>
+<strong>为什么流式工具执行？</strong> 传统方式是等模型完整输出所有 tool_use block，再批量执行。但 Claude 可能在一次回复中调用多个工具，等待完整输出浪费了工具执行时间。流式执行让工具在模型还在"思考"下一个调用时就开始跑，总延迟 = max(模型输出时间, 最长工具执行时间) 而非两者之和。<br><br>
+<strong>为什么四层压缩而不是一层？</strong> 全量压缩（autocompact）需要额外的 API 调用，成本高且延迟大。Snip（零 API 调用）和 Microcompact（轻量缓存操作）能在大多数情况下释放足够空间，只有当轻量策略不够时才触发 Context Collapse 和 Autocompact。Session Memory Compact 更进一步——用磁盘上已有的摘要替代模型调用。<br><br>
+<strong>为什么 Feature Gate 用编译时消除？</strong> 运行时 if/else 检查仍然会把代码打包进产物，增加包体积和安全面。编译时消除确保外部 build（npm 发布版）中实验性功能的代码<strong>物理上不存在</strong>，既减少体积又避免被逆向发现未发布功能。
+</div>
+
+<div class="nav-link">
+  <a href="ch15.html">&larr; 上一章：Feature Gates</a>
+  <a href="ch17.html">下一章：数据流全景 &rarr;</a>
+</div>
+</body>
+</html>

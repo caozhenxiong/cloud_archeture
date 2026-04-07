@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>四、会话运行时</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>四、会话运行时 (<code>QueryEngine.ts</code>)</h1>
+<p>QueryEngine 是 query loop 的会话级包装器，按对话（不是按请求）创建一个实例。</p>
+
+<h3>4.1 职责</h3>
+<ul>
+<li>构建系统提示（调用 <code>fetchSystemPromptParts()</code>）</li>
+<li>初始化每轮参数（模型选择、思考配置、工具权限）</li>
+<li>维护跨 turn 状态（<code>mutableMessages</code>、<code>totalUsage</code>、权限拒绝记录）</li>
+<li>SDK 兼容性映射（工具重命名、消息格式化）</li>
+<li>文件历史快照管理</li>
+</ul>
+
+<h3>4.2 核心方法</h3>
+<pre><code>class QueryEngine {
+  submitMessage(userInput)     // 启动新 turn
+  // 内部调用 query() 生成器，yield 出 StreamEvent / Message
+  // 每轮结束后累积 usage 和 cost
+}</code></pre>
+
+<h3>4.3 依赖注入 (<code>query/deps.ts</code>)</h3>
+<p>四个核心依赖，可在测试中替换：</p>
+<pre><code>type QueryDeps = {
+  callModel: queryModelWithStreaming   // API 调用
+  microcompact: microcompactMessages   // 缓存编辑压缩
+  autocompact: autoCompactIfNeeded     // 全量摘要压缩
+  uuid: () =&gt; string                   // 查询链 ID 生成
+}</code></pre>
+
+<h3>4.4 QueryEngine 与 query.ts 的关系</h3>
+<div class="note">
+<strong>QueryEngine 是"会话级"包装器，query.ts 是"轮级"状态机</strong>。一个 QueryEngine 实例对应一整段对话，内部每次 <code>submitMessage()</code> 都会启动一轮 query.ts 的 <code>while(true)</code> 循环。QueryEngine 负责在轮次之间保持连续性：<br><br>
+<ul>
+<li><strong>系统提示构建</strong>：每轮开始前调用 <code>fetchSystemPromptParts()</code>，组装 54KB+ 的系统提示（工具描述 + 上下文区段 + feature gate 区段 + MCP 内联）</li>
+<li><strong>模型参数初始化</strong>：每轮根据当前设置选择模型（支持运行时切换）、配置思考模式（thinking budget）、确定工具权限</li>
+<li><strong>跨 turn 状态维护</strong>：<code>mutableMessages</code> 是核心消息数组（跨轮共享，压缩时原地修改）；<code>totalUsage</code> 累积所有轮的 token 消耗；权限拒绝记录在 auto 模式下用于回退到提示</li>
+<li><strong>SDK 兼容性</strong>：处理工具名称的新旧映射（如别名降级）、消息格式在 SDK 版本间的差异</li>
+<li><strong>文件历史快照</strong>：追踪会话期间读取/修改过的文件，压缩后恢复时用来决定重新附加哪些文件（最近 5 个，50K token 预算）</li>
+</ul>
+</div>
+
+<div class="nav-link">
+  <a href="ch03.html">&larr; 上一章：核心 Agent 循环</a>
+  <a href="ch05.html">下一章：工具系统 &rarr;</a>
+</div>
+</body>
+</html>

@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>十五、Feature Gates</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>十五、Feature Gates</h1>
+<p>Claude Code 大量使用编译时 feature gates（<code>feature('...')</code>）：</p>
+
+<table><tr><th>类别</th><th>Gate</th></tr>
+<tr><td>核心运行时</td><td><code>KAIROS</code>, <code>COORDINATOR_MODE</code>, <code>PROACTIVE</code>, <code>DAEMON</code>, <code>BG_SESSIONS</code></td></tr>
+<tr><td>远程/控制面</td><td><code>BRIDGE_MODE</code>, <code>DIRECT_CONNECT</code>, <code>SSH_REMOTE</code>, <code>UDS_INBOX</code>, <code>CCR_MIRROR</code></td></tr>
+<tr><td>上下文管理</td><td><code>REACTIVE_COMPACT</code>, <code>CONTEXT_COLLAPSE</code>, <code>HISTORY_SNIP</code>, <code>CACHED_MICROCOMPACT</code>, <code>TOKEN_BUDGET</code></td></tr>
+<tr><td>工具/自动化</td><td><code>AGENT_TRIGGERS</code>, <code>WORKFLOW_SCRIPTS</code>, <code>MONITOR_TOOL</code>, <code>WEB_BROWSER_TOOL</code></td></tr>
+<tr><td>记忆/Skill</td><td><code>TEAMMEM</code>, <code>EXTRACT_MEMORIES</code>, <code>EXPERIMENTAL_SKILL_SEARCH</code>, <code>SKILL_IMPROVEMENT</code></td></tr>
+<tr><td>安全/分类</td><td><code>TRANSCRIPT_CLASSIFIER</code>, <code>BASH_CLASSIFIER</code>, <code>HARD_FAIL</code></td></tr>
+<tr><td>同步/策略</td><td><code>UPLOAD_USER_SETTINGS</code>, <code>DOWNLOAD_USER_SETTINGS</code></td></tr></table>
+
+<p><strong>设计</strong>：<code>feature()</code> 在编译时做死代码消除，外部 build 中 gate 为 false 的代码完全不存在。</p>
+
+<div class="nav-link">
+  <a href="ch14.html">&larr; 上一章：停止钩子</a>
+  <a href="ch16.html">下一章：关键设计原则 &rarr;</a>
+</div>
+</body>
+</html>

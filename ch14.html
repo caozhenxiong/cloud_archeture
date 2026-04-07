@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>十四、停止钩子</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>十四、停止钩子 (<code>query/stopHooks.ts</code>)</h1>
+<p>每轮 Agent 循环结束时运行。</p>
+
+<h3>14.1 后台任务（仅主线程）</h3>
+<ul>
+<li>提示建议生成</li>
+<li>记忆提取（EXTRACT_MEMORIES）</li>
+<li>自动梦想（autoDream）</li>
+<li>Chicago MCP 清理</li>
+</ul>
+
+<h3>14.2 停止钩子（并行执行）</h3>
+<ul>
+<li>收集进度消息和错误</li>
+<li>检查 <code>preventContinuation</code> 标志</li>
+<li>为中止信号提前返回</li>
+</ul>
+
+<h3>14.3 Teammate 钩子（仅 teammate）</h3>
+<ul>
+<li>TaskCompleted 钩子（针对所有 in_progress 任务）</li>
+<li>TeammateIdle 钩子</li>
+<li>相同的 <code>preventContinuation</code> / <code>blockingError</code> 语义</li>
+</ul>
+
+<h3>14.4 返回值</h3>
+<pre><code>{ blockingErrors: Message[], preventContinuation: boolean }</code></pre>
+
+<h3>14.5 停止钩子在 Agent 循环中的位置</h3>
+<div class="note">
+<strong>时序</strong>：停止钩子在每轮 Agent 循环的<strong>工具执行完成之后、状态转移决策之前</strong>运行。这意味着所有工具结果已收集，但还没决定是继续循环还是终止。<br><br>
+<strong>后台任务不阻塞</strong>：提示建议生成、记忆提取（EXTRACT_MEMORIES）、autoDream 等后台任务异步执行，不影响主循环的状态转移。它们只在主线程运行（子 Agent 不会触发这些）。<br><br>
+<strong>阻塞 vs 非阻塞</strong>：<code>blockingErrors</code> 中的错误会作为用户消息注入下一轮（触发 <code>stop_hook_blocking</code> continue 路径），让 Claude 看到并尝试修复。<code>preventContinuation</code> 是硬停止——直接终止循环（<code>stop_hook_prevented</code> terminal reason）。<br><br>
+<strong>防死亡螺旋</strong>：当 PTL 413 恢复策略耗尽时，系统不运行停止钩子——因为停止钩子本身可能产生消息，进一步加剧 token 超限。<br><br>
+<strong>Teammate 特有钩子</strong>：<code>TaskCompleted</code> 钩子在子 Agent 完成所有 in_progress 任务后触发，通知主 Agent。<code>TeammateIdle</code> 钩子在子 Agent 轮次结束时触发，让主 Agent 知道可以分配新任务。
+</div>
+
+<div class="nav-link">
+  <a href="ch13.html">&larr; 上一章：Skill 系统</a>
+  <a href="ch15.html">下一章：Feature Gates &rarr;</a>
+</div>
+</body>
+</html>

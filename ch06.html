@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>六、权限系统</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>六、权限系统</h1>
+
+<h3>6.1 权限模式（PermissionMode）</h3>
+<table><tr><th>模式</th><th>行为</th></tr>
+<tr><td><code>default</code></td><td>按规则判断 allow / deny / ask</td></tr>
+<tr><td><code>plan</code></td><td>仅允许读取操作</td></tr>
+<tr><td><code>acceptEdits</code></td><td>自动接受文件编辑</td></tr>
+<tr><td><code>bypassPermissions</code></td><td>跳过所有检查</td></tr>
+<tr><td><code>dontAsk</code></td><td>拒绝而不提示</td></tr>
+<tr><td><code>auto</code></td><td>分类器自动决定</td></tr></table>
+
+<h3>6.2 规则来源（按优先级降序）</h3>
+<pre><code>cliArg &gt; command &gt; session &gt; localSettings &gt; userSettings &gt; projectSettings &gt; policySettings &gt; flagSettings</code></pre>
+<p>每条规则有：</p>
+<ul>
+<li><strong>行为</strong>：<code>allow</code> / <code>deny</code> / <code>ask</code></li>
+<li><strong>内容匹配</strong>（可选）：Bash 工具 <code>Bash(prefix:npm run *)</code>、文件工具 <code>Read(/path/*)</code>、Agent 工具 <code>Agent(AgentType)</code></li>
+</ul>
+
+<h3>6.3 权限检查完整流程</h3>
+<pre class="mermaid">
+flowchart TB
+    Start["工具调用请求"] --> S1
+    subgraph "阶段 1: 否决规则"
+        S1["getDenyRuleForTool()"]
+        S1 -->|"匹配"| DENY1["拒绝"]
+        S1 -->|"通过"| S1b["validateInput()"]
+    end
+    S1b --> S2
+    subgraph "阶段 2: PreToolUse 钩子"
+        S2["运行钩子"] -->|"拒绝"| DENY2["钩子拒绝"]
+        S2 -->|"通过"| S3
+    end
+    subgraph "阶段 3: 许可决定"
+        S3{"权限模式?"}
+        S3 -->|"plan"| PLAN["仅允许只读"]
+        S3 -->|"bypass"| ALLOW1["无条件允许"]
+        S3 -->|"dontAsk"| DENY3["无条件拒绝"]
+        S3 -->|"default/auto"| S3a["检查规则"]
+        S3a --> S3b{"同时有\nallow+deny?"}
+        S3b -->|"仅 allow"| ALLOW2["允许"]
+        S3b -->|"两者皆有"| ASK["询问用户"]
+        S3b -->|"都没有"| S3c["Bash 分类器"]
+        S3c -->|"危险"| DENY4["自动拒绝"]
+        S3c -->|"安全"| ALLOW3["允许"]
+        S3c -->|"不确定"| ASK
+    end
+    ASK --> S4
+    ALLOW2 --> S4
+    ALLOW3 --> S4
+    PLAN --> S4
+    subgraph "阶段 4-5"
+        S4["tool.checkPermissions()"] --> S5["PostToolUse 钩子"]
+    end
+    S5 --> EXEC["执行 tool.call()"]
+    style DENY1 fill:#3a1a1a,stroke:#f85149,color:#e6edf3
+    style DENY2 fill:#3a1a1a,stroke:#f85149,color:#e6edf3
+    style DENY3 fill:#3a1a1a,stroke:#f85149,color:#e6edf3
+    style DENY4 fill:#3a1a1a,stroke:#f85149,color:#e6edf3
+    style ALLOW1 fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style ALLOW2 fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style ALLOW3 fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style ASK fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style EXEC fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+</pre>
+<div class="note">
+<strong>5 阶段逐层过滤</strong>：请求首先经过否决规则（deny 直接拦截，连工具列表都不会出现）；然后 PreToolUse 钩子允许第三方拦截（DSO、插件等）；接着进入核心许可决定——根据权限模式分流：<code>plan</code> 仅放行只读，<code>bypass</code> 全放行，<code>dontAsk</code> 全拒绝，<code>default/auto</code> 走规则检查。<br><br>
+<strong>规则冲突处理</strong>：如果同时匹配到 allow 和 deny 规则，退化为 ask（询问用户），不会静默做出决定。没有匹配规则时走 Bash 分类器——YOLO 分类器拦截明显危险命令（<code>rm -rf</code> 等），Transcript 分类器根据对话历史做判断，不确定的才提示用户。<br><br>
+<strong>最后两阶段</strong>：通过规则检查后，工具自身的 <code>checkPermissions()</code> 做自定义权限校验（如文件路径范围），PostToolUse 钩子在执行后运行（用于审计、日志等）。
+</div>
+
+<h3>6.4 沙箱</h3>
+<p>沙箱通过 <code>@anthropic-ai/sandbox-runtime</code> 适配器实现：</p>
+<table><tr><th>维度</th><th>控制</th></tr>
+<tr><td>文件系统读/写</td><td>路径白名单 / 黑名单</td></tr>
+<tr><td>网络</td><td>主机模式允许 / 拒绝</td></tr>
+<tr><td>Unix Socket</td><td>允许列表</td></tr></table>
+<p><strong>权限系统在沙箱之上</strong>，两者构成纵深防御。权限拒绝优先于沙箱允许。</p>
+
+<h3>6.5 拒绝追踪</h3>
+<p>追踪用户在当前会话中的权限拒绝计数。达到阈值后，即使处于 auto 模式也回退到提示模式，防止过度自动拒绝。</p>
+
+<div class="nav-link">
+  <a href="ch05.html">&larr; 上一章：工具系统</a>
+  <a href="ch07.html">下一章：上下文窗口管理 &rarr;</a>
+</div>
+
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'dark',themeVariables:{darkMode:true,background:'#161b22',primaryColor:'#1f3a5f',primaryTextColor:'#e6edf3',primaryBorderColor:'#58a6ff',lineColor:'#58a6ff',secondaryColor:'#3b2e1a',tertiaryColor:'#2a1f3a',fontFamily:'-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,Helvetica,Arial,sans-serif',fontSize:'14px'},flowchart:{curve:'basis',useMaxWidth:true,htmlLabels:true,padding:15}});
+</script>
+</body>
+</html>

@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>二十、实战案例：长时运行应用开发的 Harness 设计</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>二十、实战案例：长时运行应用开发的 Harness 设计</h1>
+<blockquote>
+译自 Anthropic Engineering Blog：<a href="https://www.anthropic.com/engineering/harness-design-long-running-apps">Harness Design for Long-Running Application Development</a><br>
+作者：Prithvi Rajasekaran（Anthropic Labs）｜ 发布：2026 年 3 月 24 日
+</blockquote>
+
+<!-- ==================== 第一部分：文章译文 ==================== -->
+<h2 id="part1">第一部分：文章译文</h2>
+
+<h3>1. 问题背景</h3>
+<p>作者面临两个相互关联的挑战：<strong>让 Claude 生成高质量的前端设计</strong>，以及<strong>让它自主开发完整应用</strong>。此前的 prompt 工程和 harness 设计都撞上了性能天花板。</p>
+<p>核心矛盾：单 Agent 可以在 20 分钟、$9 完成任务，但质量差；要达到人类水平，需要运行数小时、多轮迭代。</p>
+
+<h3>2. 核心创新：受 GAN 启发的多 Agent 架构</h3>
+<p>作者从 GAN（生成对抗网络）获得灵感，实现了<strong>生成者-评估者</strong>模式。关键洞察是：将主观的设计判断转化为可测量的标准。</p>
+
+<pre class="mermaid">
+flowchart LR
+    USER["用户\n1-4 句话描述"] --> PLANNER["Planner\n规划者"]
+    PLANNER -->|"详细产品规格"| GEN["Generator\n生成者"]
+    GEN -->|"实现代码\ngit commit"| EVAL["Evaluator\n评估者"]
+    EVAL -->|"通过 ✅"| DONE["交付"]
+    EVAL -->|"打回 ❌\n附 bug 列表"| GEN
+    style PLANNER fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style GEN fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style EVAL fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style DONE fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+</pre>
+
+<h3>3. 两个关键失败模式</h3>
+
+<h4>失败模式 1：上下文退化（Context Degradation）</h4>
+<p>随着上下文窗口被填满，模型逐渐失去连贯性。作者发现：</p>
+<blockquote>"Sonnet 4.5 的上下文焦虑（context anxiety）严重到单靠压缩（compaction）无法解决。"</blockquote>
+<p>解决方案：<strong>上下文重置（Context Reset）</strong>——彻底清空上下文窗口，用结构化的交接文档传递状态。比起就地压缩（in-place compaction），重置提供了干净的"白板"。</p>
+
+<table><tr><th>策略</th><th>做法</th><th>效果</th></tr>
+<tr><td>压缩（Compaction）</td><td>就地总结历史，保留摘要</td><td>Sonnet 4.5 上不够用，模型仍会退化</td></tr>
+<tr><td>重置（Reset）</td><td>清空上下文，写交接文档传递状态</td><td>更有效，但增加编排复杂度和 token 开销</td></tr></table>
+
+<h4>失败模式 2：自我评估偏差</h4>
+<blockquote>"Agent 倾向于自信地称赞自己的作品——即使在人类观察者看来，质量明显平庸。"</blockquote>
+<p>解决方案：<strong>分离评估者和生成者</strong>。让独立的 Evaluator 带着怀疑态度审查，比让 Generator 自我批评有效得多。</p>
+
+<h3>4. 三 Agent 系统详解</h3>
+
+<h4>Planner（规划者）</h4>
+<ul>
+<li><strong>输入</strong>：用户的 1-4 句话需求描述</li>
+<li><strong>输出</strong>：详细的产品规格文档</li>
+<li><strong>Prompt 指导</strong>："范围要有野心"（Be ambitious about scope），但避免写死技术实现细节——因为过细的技术规格如果有错，会级联放大到下游</li>
+<li><strong>额外要求</strong>：自然地融入 AI 功能</li>
+</ul>
+
+<h4>Generator（生成者）</h4>
+<ul>
+<li><strong>技术栈</strong>：React + Vite + FastAPI + SQLite/PostgreSQL</li>
+<li><strong>工作模式</strong>：按 Sprint 迭代，每次只实现一个功能</li>
+<li><strong>自评环节</strong>：每个 Sprint 完成后先自评，再交给 Evaluator QA</li>
+<li><strong>版本控制</strong>：每个 Sprint 通过 Git 提交变更</li>
+</ul>
+
+<h4>Evaluator（评估者）</h4>
+<ul>
+<li><strong>工具</strong>：Playwright MCP（自动化浏览器测试）</li>
+<li><strong>工作方式</strong>：实际启动应用，点击 UI、调用 API 端点、验证功能</li>
+<li><strong>迭代强度</strong>：每代 5-15 轮迭代，多小时运行</li>
+</ul>
+
+<h3>5. Sprint 合同机制</h3>
+<p>在编码之前，Generator 和 Evaluator <strong>协商</strong>出明确的验收标准（Sprint Contract）：</p>
+<blockquote>"单个 Sprint 3 就有 27 条验收标准，覆盖关卡编辑器的方方面面。"</blockquote>
+<p>合同的作用是<strong>桥接</strong>高层产品规格和可测试的实现细节。双方必须达成一致才开始编码。</p>
+
+<h3>6. 评估框架</h3>
+<p>四个评估维度（从前端设计领域适配到全栈）：</p>
+<table><tr><th>维度</th><th>评估内容</th><th>示例</th></tr>
+<tr><td><strong>设计质量</strong></td><td>视觉一致性、情绪、身份感</td><td>配色方案是否统一，是否有品牌感</td></tr>
+<tr><td><strong>原创性</strong></td><td>刻意的创意选择 vs 模板默认值</td><td>是否只是 Tailwind 默认样式</td></tr>
+<tr><td><strong>工艺</strong></td><td>排版、间距、对比度等执行基本功</td><td>按钮间距是否一致，字体层级是否清晰</td></tr>
+<tr><td><strong>功能性</strong></td><td>可用性、任务完成度（独立于美学）</td><td>核心流程是否能走通</td></tr></table>
+
+<p>评估通过 Few-shot 校准——提供详细的评分示例和分级说明。作者发现一个有趣现象：prompt 中加入"最好的设计是博物馆级别的"这样的描述，会意外地让输出在视觉风格上趋同。</p>
+
+<p>Evaluator 发现的具体 bug 示例：</p>
+<blockquote>"矩形填充工具只在拖拽起点和终点放置瓦片，而不是填充整个区域。"</blockquote>
+
+<h3>7. Opus 4.6 带来的变化</h3>
+<p>作者用 Opus 4.6 重新测试后，发现模型能力的提升改变了架构需求：</p>
+<blockquote>"Opus 4.6 规划更仔细、长时间 agentic 任务更持久、在大型代码库中更可靠、代码审查和调试能力更强。"</blockquote>
+
+<table><tr><th>组件</th><th>Sonnet 4.5 时代</th><th>Opus 4.6 时代</th></tr>
+<tr><td>Sprint 分解</td><td>必须——模型无法处理大范围任务</td><td>可选——模型能自己管理范围</td></tr>
+<tr><td>Context Reset</td><td>必须——compaction 不够用</td><td>不再需要——auto compaction 足够</td></tr>
+<tr><td>Evaluator</td><td>核心——基线质量需要外部反馈</td><td>仍有价值——边缘情况和复杂 bug</td></tr></table>
+
+<p><strong>金句</strong>：</p>
+<blockquote>"Harness 的每个组件都编码了一个'模型自己做不到'的假设。这些假设值得随着模型进步不断重新验证。"</blockquote>
+
+<h3>8. 成本与时间数据</h3>
+
+<h4>Game Maker（Opus 4.5）</h4>
+<table><tr><th>模式</th><th>时间</th><th>成本</th><th>质量</th></tr>
+<tr><td>单 Agent 基线</td><td>20 分钟</td><td>$9</td><td>差</td></tr>
+<tr><td>多 Agent Harness</td><td>6 小时</td><td>$200</td><td>大幅提升</td></tr></table>
+
+<h4>DAW 音频工作站（Opus 4.6，简化架构）</h4>
+<table><tr><th>阶段</th><th>时间</th><th>成本</th></tr>
+<tr><td>Planner（规划）</td><td>4.7 分钟</td><td>$0.46</td></tr>
+<tr><td>Build（3 轮构建）</td><td>~3.2 小时</td><td>$113.85</td></tr>
+<tr><td>QA（3 轮测试）</td><td>~25 分钟</td><td>$10.39</td></tr>
+<tr><td><strong>总计</strong></td><td><strong>3 小时 50 分</strong></td><td><strong>$124.70</strong></td></tr></table>
+
+<hr>
+
+<!-- ==================== 第二部分：在 Claude Code 中的应用 ==================== -->
+<h2 id="part2">第二部分：在 Claude Code 中的实现</h2>
+
+<h3>9. 架构映射</h3>
+<p>文章的三 Agent 系统可以完全用 Claude Code 的现有基础设施实现：</p>
+
+<pre class="mermaid">
+flowchart TB
+    subgraph CC["Claude Code 基础设施"]
+        AGENTS[".claude/agents/\nplanner.md\ngenerator.md\nevaluator.md"]
+        TEAM["Team 系统\nTeamCreate\nTaskCreate\nSendMessage"]
+        MCP["MCP 集成\nPlaywright MCP"]
+        SIDE["独立 Sidechain\n天然 Context 隔离"]
+    end
+    subgraph ARTICLE["文章三 Agent 系统"]
+        PLAN["Planner"]
+        GEN["Generator"]
+        EVAL["Evaluator"]
+        CONTRACT["Sprint 合同"]
+        RESET["Context Reset"]
+    end
+    PLAN -.->|"对应"| AGENTS
+    GEN -.->|"对应"| AGENTS
+    EVAL -.->|"对应"| AGENTS
+    CONTRACT -.->|"对应"| TEAM
+    RESET -.->|"对应"| SIDE
+    EVAL -.->|"使用"| MCP
+    style CC fill:#0d1117,stroke:#58a6ff,color:#58a6ff
+    style ARTICLE fill:#0d1117,stroke:#f78166,color:#f78166
+</pre>
+
+<table><tr><th>文章组件</th><th>Claude Code 对应</th><th>实现方式</th></tr>
+<tr><td>Planner Agent</td><td><code>.claude/agents/planner.md</code></td><td>自定义 Agent 定义，限制为只读工具 + Write</td></tr>
+<tr><td>Generator Agent</td><td><code>.claude/agents/generator.md</code></td><td>自定义 Agent，有 Edit/Write/Bash 权限</td></tr>
+<tr><td>Evaluator Agent</td><td><code>.claude/agents/evaluator.md</code></td><td>自定义 Agent，配置 Playwright MCP</td></tr>
+<tr><td>Sprint 合同</td><td>文件通信 + TaskCreate</td><td>Agent 间通过 Markdown 文件传递合同</td></tr>
+<tr><td>Context Reset</td><td>独立 Sidechain</td><td>每个子 Agent 天然拥有独立上下文</td></tr>
+<tr><td>迭代循环</td><td>Team 任务系统</td><td>主 Agent 编排，任务依赖控制流程</td></tr>
+<tr><td>Playwright 测试</td><td>MCP Server</td><td><code>settings.json</code> 配置 Playwright MCP</td></tr></table>
+
+<h3>10. 具体实现：Agent 定义文件</h3>
+
+<h4>Planner Agent</h4>
+<pre><code># .claude/agents/planner.md
+---
+name: planner
+description: 将用户需求扩展为详细产品规格
+allowedTools:
+  - Read
+  - Glob
+  - Grep
+  - WebSearch
+  - Write
+---
+
+你是产品规划者。用户会给你 1-4 句话的需求描述。
+
+## 你的任务
+输出详细的产品规格文档，写入 docs/spec.md。
+
+## 规则
+- 范围要有野心（Be ambitious about scope）
+- 不要写死技术实现细节（避免级联错误）
+- 自然地融入 AI 功能
+- 输出格式：功能列表 + 用户故事 + 验收标准
+- 每个功能都要有明确的「完成定义」</code></pre>
+
+<h4>Generator Agent</h4>
+<pre><code># .claude/agents/generator.md
+---
+name: generator
+description: 按 Sprint 迭代实现功能
+allowedTools:
+  - Read
+  - Edit
+  - Write
+  - Bash
+  - Glob
+  - Grep
+---
+
+你是全栈开发者。使用 React + Vite + FastAPI + SQLite 技术栈。
+
+## 工作流程
+1. 读取 docs/spec.md 理解需求
+2. 读取 docs/sprint-contract.md 理解当前 Sprint 验收标准
+3. 按 Sprint 逐个实现功能
+4. 每个 Sprint 完成后 git commit
+5. 自评：对照验收标准逐条检查
+6. 将状态写入 docs/sprint-status.md
+
+## 规则
+- 每次只做一个功能，不要跳跃
+- 先跑通再优化
+- 遇到问题先查错误日志，不要猜</code></pre>
+
+<h4>Evaluator Agent</h4>
+<pre><code># .claude/agents/evaluator.md
+---
+name: evaluator
+description: 通过 Playwright 自动化测试验证功能
+allowedTools:
+  - Read
+  - Bash
+  - Write
+  - mcp__playwright__navigate
+  - mcp__playwright__click
+  - mcp__playwright__fill
+  - mcp__playwright__screenshot
+  - mcp__playwright__evaluate
+---
+
+你是 QA 测试专家。使用 Playwright 实际运行应用并测试。
+
+## 评估维度
+1. **功能完整性**：对照 sprint-contract.md 逐条验证
+2. **设计质量**：布局一致性、间距、对比度
+3. **边缘情况**：错误处理、空状态、极端输入
+4. **可用性**：核心流程是否能顺畅走通
+
+## 工作流程
+1. Bash: cd frontend && npm run dev（启动应用）
+2. 用 Playwright 导航到应用
+3. 逐条验证验收标准
+4. 截图记录问题
+5. 输出结论到 docs/eval-feedback.md：
+   - PASS: 列出通过的标准
+   - FAIL: 列出失败的标准 + bug 描述 + 截图路径
+   - 给出明确的 ✅通过 或 ❌打回 结论
+
+## 规则
+- 必须实际操作 UI，不要只看代码
+- 带着怀疑态度测试，不要轻易通过
+- bug 描述要具体（"矩形填充工具只在起点终点放置瓦片"而非"填充有问题"）</code></pre>
+
+<h3>11. Playwright MCP 配置</h3>
+<pre><code>// .claude/settings.json
+{
+  "mcpServers": {
+    "playwright": {
+      "command": "npx",
+      "args": ["@anthropic-ai/mcp-playwright"]
+    }
+  }
+}</code></pre>
+
+<h3>12. 编排流程</h3>
+<pre><code>## 用户只需要说：
+"帮我开发一个 DAW 音频工作站，用三个 Agent 协作：Planner 规划、Generator 实现、Evaluator 测试"
+
+## Claude Code 的执行流程：
+
+### 阶段 1：规划（~5 分钟）
+主 Agent → 启动 Planner Agent
+Planner  → 读取用户需求
+         → 输出 docs/spec.md（详细产品规格）
+         → 完成，返回主 Agent
+
+### 阶段 2：协商 Sprint 合同
+主 Agent → 读取 spec.md
+         → 拆分为多个 Sprint
+         → 为每个 Sprint 生成验收标准
+         → 写入 docs/sprint-contract.md
+
+### 阶段 3：迭代开发（每个 Sprint 重复）
+┌─────────────────────────────────────────────┐
+│  主 Agent → 启动 Generator Agent            │
+│  Generator → 读取 sprint-contract.md         │
+│           → 实现代码                         │
+│           → git commit                       │
+│           → 自评 → 写入 sprint-status.md     │
+│           → 完成，返回主 Agent                │
+│                                              │
+│  主 Agent → 启动 Evaluator Agent             │
+│  Evaluator → 启动应用（npm run dev）          │
+│           → Playwright 自动化测试             │
+│           → 写入 eval-feedback.md            │
+│           → 结论：✅通过 或 ❌打回            │
+│                                              │
+│  如果打回 → Generator 读取反馈 → 修复 → 重测  │
+│  如果通过 → 进入下一个 Sprint                 │
+└─────────────────────────────────────────────┘
+
+### 阶段 4：交付
+主 Agent → 汇总所有 Sprint 结果
+         → 最终验收测试
+         → 输出完成报告</code></pre>
+
+<h3>13. Context 隔离：Claude Code 的天然优势</h3>
+
+<p>文章中最棘手的问题——<strong>Context Degradation</strong>——在 Claude Code 中被架构自然解决：</p>
+
+<pre class="mermaid">
+flowchart TB
+    MAIN["主 Agent\n（编排层，上下文小）"]
+    MAIN --> P["Planner\n独立 Sidechain\n只处理规划\n~5K token"]
+    MAIN --> G1["Generator Sprint 1\n独立 Sidechain\n只处理一个功能\n~30K token"]
+    MAIN --> E1["Evaluator Sprint 1\n独立 Sidechain\n只处理测试\n~20K token"]
+    MAIN --> G2["Generator Sprint 2\n新的 Sidechain\n干净上下文"]
+    MAIN --> E2["Evaluator Sprint 2\n新的 Sidechain\n干净上下文"]
+    style MAIN fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style P fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style G1 fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style E1 fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+    style G2 fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style E2 fill:#2a1f3a,stroke:#d2a8ff,color:#e6edf3
+</pre>
+
+<div class="note">
+<strong>每个子 Agent 都是独立的 Sidechain</strong>（参见 ch12）。这意味着：
+<ul>
+<li><strong>天然 Context Reset</strong>：每个 Agent 启动时上下文是干净的，不会继承前一个 Agent 的历史</li>
+<li><strong>无需手动交接</strong>：通过文件（spec.md、contract.md、feedback.md）传递状态，比手动写交接文档更结构化</li>
+<li><strong>主 Agent 上下文小</strong>：主 Agent 只做编排，不处理具体代码，上下文消耗小</li>
+<li><strong>每个 Sprint 是新 Sidechain</strong>：Generator Sprint 2 不会受 Sprint 1 的上下文污染</li>
+</ul>
+这正是文章作者在 Sonnet 4.5 上用 Context Reset 手动实现的效果，但 Claude Code 的架构让它<strong>自动发生</strong>。
+</div>
+
+<h3>14. 文章金句与 Claude Code 源码的对应</h3>
+
+<table><tr><th>文章金句</th><th>Claude Code 源码对应</th></tr>
+<tr><td>"Agent 自信地称赞平庸的作品"</td><td>这就是为什么 Claude Code 不做工具选择判断——让模型自己决定，但用<strong>权限系统</strong>（ch06）做安全兜底</td></tr>
+<tr><td>"Compaction 在 Sonnet 4.5 上不够用"</td><td>Claude Code 因此设计了<strong>四层压缩</strong>（ch07），从零成本的 Snip 到重量级的 Autocompact 逐级降级</td></tr>
+<tr><td>"Opus 4.6 消除了 context anxiety"</td><td>Claude Code 的 <strong>Context Collapse</strong>（ch07 Layer 3）是为 Opus 设计的——虚拟投影而非破坏性压缩</td></tr>
+<tr><td>"每个组件编码了一个假设"</td><td>Claude Code 的 <strong>Feature Gate 编译时消除</strong>（ch15）正是这个哲学——假设不成立时，代码物理上不存在</td></tr>
+<tr><td>"Sprint 合同有 27 条验收标准"</td><td>Claude Code 的 <strong>Task 系统</strong>（TaskCreate + blockedBy 依赖）可以表达这种结构化的验收流程</td></tr>
+<tr><td>"Evaluator 通过 Playwright 实际操作 UI"</td><td>Claude Code 的 <strong>MCP 集成</strong>（ch11）原生支持 Playwright MCP Server</td></tr>
+<tr><td>"假设值得随模型进步重新验证"</td><td>Claude Code 的 <strong>10 条设计原则</strong>（ch16）中"Feature Gate 编译时消除"确保可以快速移除不再需要的 workaround</td></tr></table>
+
+<h3>15. 关键启示</h3>
+
+<div class="note">
+<strong>对 AI Agent 开发者的三条核心建议：</strong>
+
+<p><strong>1. 分离评估和生成</strong><br>
+不要让同一个 Agent 既写代码又评判质量。在 Claude Code 中，用独立的 Evaluator Agent + Playwright MCP 实现外部反馈循环。这比在 prompt 里加"请严格评审自己的代码"有效 10 倍。</p>
+
+<p><strong>2. 用架构解决上下文问题，不要只靠 prompt</strong><br>
+Context Degradation 是所有长时运行 Agent 的死敌。Claude Code 的方案是四层压缩 + Sidechain 隔离。你的 Agent 框架也需要类似的机制——要么压缩，要么隔离，要么两者都用。</p>
+
+<p><strong>3. 为每个 workaround 设置退出条件</strong><br>
+文章最深刻的洞察是：随着模型进步，Sprint 分解从"必须"变成了"可选"。你的 Agent 架构中的每个补丁都应该有一个 feature gate——当模型能力超过了你的假设，一行配置就能移除整个 workaround。</p>
+</div>
+
+<div class="nav-link">
+  <a href="ch19.html">&larr; 上一章：代码读写机制</a>
+  <a href="ch21.html">下一章：CLI 客户端版方案 &rarr;</a>
+</div>
+
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'dark',themeVariables:{darkMode:true,background:'#161b22',primaryColor:'#1f3a5f',primaryTextColor:'#e6edf3',primaryBorderColor:'#58a6ff',lineColor:'#58a6ff',secondaryColor:'#3b2e1a',tertiaryColor:'#2a1f3a',fontFamily:'-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,Helvetica,Arial,sans-serif',fontSize:'14px'},flowchart:{curve:'basis',useMaxWidth:true,htmlLabels:true,padding:15}});
+</script>
+</body>
+</html>

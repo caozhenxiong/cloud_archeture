@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>十三、Skill 系统</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>十三、Skill 系统</h1>
+
+<h3>13.1 Skill 来源</h3>
+<table><tr><th>来源</th><th>加载方式</th></tr>
+<tr><td>内置 bundled</td><td>编译进二进制</td></tr>
+<tr><td>磁盘</td><td><code>.claude/skills/</code> 目录扫描</td></tr>
+<tr><td>插件</td><td>plugin loader</td></tr>
+<tr><td>MCP</td><td>MCP server 暴露的 prompt</td></tr>
+<tr><td>策略</td><td>policy settings</td></tr></table>
+
+<h3>13.2 Skill 定义</h3>
+<pre><code>BundledSkillDefinition = {
+  name: string
+  description: string
+  getPromptForCommand: (args, context) =&gt; ContentBlockParam[]
+  files?: Record&lt;string, string&gt;    // 引用文件，首次调用时提取
+  allowedTools?: string[]           // 限制可用工具
+  hooks?: HooksSettings             // 自定义钩子
+  context?: 'inline' | 'fork'      // 执行上下文
+  agent?: string                    // 关联 Agent 定义
+  isEnabled?: () =&gt; boolean         // 运行时启用检查
+}</code></pre>
+
+<h3>13.3 引用文件懒提取</h3>
+<p>内置 Skill 的引用文件在首次调用时提取到 <code>~/.claude/bundled-skills/{skillName}/</code>：</p>
+<ul>
+<li>原子写入（O_EXCL | O_NOFOLLOW）防 symlink 攻击</li>
+<li>Prompt 前缀注入基础目录路径，模型可按需 Read/Grep</li>
+</ul>
+
+<h3>13.4 Skill 执行机制</h3>
+<div class="note">
+<strong>Skill 本质是 prompt 注入</strong>：<code>getPromptForCommand()</code> 返回 <code>ContentBlockParam[]</code>，作为用户消息注入当前轮次上下文。Skill 不直接执行代码，而是通过注入指令让 Claude 按照 Skill 定义的流程工作。<br><br>
+<strong>执行上下文</strong>：<code>context: 'inline'</code> 在当前对话中直接执行；<code>context: 'fork'</code> 创建独立的子对话（不污染主对话历史）。<br><br>
+<strong>工具限制</strong>：<code>allowedTools</code> 可以限制 Skill 执行期间可用的工具集（例如只允许 Read/Grep 的只读 Skill）。Skill 还可以通过 <code>hooks</code> 注入自定义的 PreToolUse/PostToolUse 钩子。<br><br>
+<strong>与 Agent 的关联</strong>：<code>agent</code> 字段可以关联一个 Agent 定义（<code>.claude/agents/</code> 目录下），让 Skill 触发时以特定 Agent 角色运行。<br><br>
+<strong>Skill 发现</strong>：<code>EXPERIMENTAL_SKILL_SEARCH</code> gate 开启时，支持运行时搜索匹配的 Skill，<code>SKILL_IMPROVEMENT</code> gate 支持根据使用反馈改进 Skill 定义。压缩后 Skill 内容会被恢复（25K token 预算，每个 Skill 5K）。
+</div>
+
+<div class="nav-link">
+  <a href="ch12.html">&larr; 上一章：多 Agent 系统</a>
+  <a href="ch14.html">下一章：停止钩子 &rarr;</a>
+</div>
+</body>
+</html>

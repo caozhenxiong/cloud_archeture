@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>二十三、Java 复刻方案：CLI vs Server 对比与实施路径</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>二十三、Java 复刻方案对比与实施路径</h1>
+<blockquote>基于 Claude Code 源码架构分析，设计 Java 版 AI Agent 的两套方案对比，以及"先 CLI 再 Server"的分阶段实施策略。</blockquote>
+
+<!-- ==================== 方案对比 ==================== -->
+<h2>一、两套方案全面对比</h2>
+
+<h3>1.1 定位差异</h3>
+<table>
+<tr><th>维度</th><th>CLI 版（客户端）</th><th>Server 版（服务端）</th></tr>
+<tr><td><strong>目标用户</strong></td><td>自己用 / 单人开发者</td><td>团队 / 多用户 / 对外 SaaS</td></tr>
+<tr><td><strong>运行模式</strong></td><td>本地终端，单进程单用户</td><td>服务器部署，多用户并发</td></tr>
+<tr><td><strong>交互方式</strong></td><td>终端 readline + 流式文本输出</td><td>REST API + WebSocket 流式推送</td></tr>
+<tr><td><strong>权限审批</strong></td><td>终端弹 y/n 提示，阻塞等待</td><td>WebSocket 推送审批请求，前端弹窗</td></tr>
+<tr><td><strong>持久化</strong></td><td>JSONL 文件 + MEMORY.md 文件</td><td>PostgreSQL + Redis</td></tr>
+<tr><td><strong>部署方式</strong></td><td>本地 java -jar 或 GraalVM native</td><td>Docker Compose（含 DB/Redis）</td></tr>
+<tr><td><strong>商业价值</strong></td><td>无</td><td>有（可做成 SaaS 或内部平台）</td></tr>
+</table>
+
+<h3>1.2 技术栈对比</h3>
+<table>
+<tr><th>维度</th><th>CLI 版</th><th>Server 版</th></tr>
+<tr><td>Web 框架</td><td><strong>无</strong>（不需要）</td><td>Spring Boot 3.3 + WebFlux</td></tr>
+<tr><td>CLI 框架</td><td>Picocli 4.7 + JLine 3.26</td><td><strong>无</strong>（不需要）</td></tr>
+<tr><td>HTTP 客户端</td><td>java.net.http.HttpClient（JDK 内置）</td><td>WebClient（Spring，非阻塞）</td></tr>
+<tr><td>LLM 流式响应</td><td>自研 SSE 解析器（~100 行）</td><td>Reactor Flux + WebClient SSE</td></tr>
+<tr><td>JSON</td><td colspan="2">Jackson 2.17（共用）</td></tr>
+<tr><td>数据库</td><td><strong>无</strong>（JSONL 文件）</td><td>PostgreSQL + MyBatis-Plus</td></tr>
+<tr><td>缓存</td><td><strong>无</strong>（内存 Map）</td><td>Redis</td></tr>
+<tr><td>认证</td><td><strong>无</strong>（本地使用）</td><td>Spring Security + JWT</td></tr>
+<tr><td>监控</td><td><strong>无</strong></td><td>Micrometer + Prometheus</td></tr>
+<tr><td>部署</td><td>单 jar / native image</td><td>Docker Compose</td></tr>
+</table>
+
+<h3>1.3 模块结构对比</h3>
+<pre class="mermaid">
+flowchart TB
+    subgraph SHARED["共享核心（两套方案完全相同）"]
+        API["jclaude-api\nLLM 协议层\nAnthropic + OpenAI"]
+        CORE["jclaude-core\nAgentLoop 状态机\n上下文压缩\n提示构建"]
+        TOOL["jclaude-tool\n12+ 内置工具\n权限系统 + 沙箱"]
+        MCP["jclaude-mcp\nMCP 协议\n4 种传输"]
+        AGENT["jclaude-agent\n多 Agent 系统\nCoordinator"]
+        COMMON["jclaude-common\n工具类 + 异常"]
+    end
+    subgraph CLI_ONLY["CLI 版独有"]
+        CLI["jclaude-cli\nPicocli 命令"]
+        TUI["jclaude-tui\nJLine 终端 UI"]
+        MEM_FILE["jclaude-memory\nJSONL 文件\nMEMORY.md"]
+    end
+    subgraph SERVER_ONLY["Server 版独有"]
+        SERVER["jclaude-server\nSpring Boot\nREST + WebSocket"]
+        ADMIN["jclaude-admin\n管理后台"]
+        MEM_DB["jclaude-memory\nPostgreSQL\nRedis"]
+        SECURITY["认证 + 限流\n+ 计费 + 监控"]
+    end
+    CORE --> API
+    TOOL --> CORE
+    MCP --> TOOL
+    AGENT --> CORE
+    CLI --> CORE
+    TUI --> CLI
+    MEM_FILE --> CORE
+    SERVER --> CORE
+    ADMIN --> SERVER
+    MEM_DB --> CORE
+    SECURITY --> SERVER
+    style SHARED fill:#0d1117,stroke:#58a6ff,color:#58a6ff
+    style CLI_ONLY fill:#0d1117,stroke:#7ee787,color:#7ee787
+    style SERVER_ONLY fill:#0d1117,stroke:#f78166,color:#f78166
+</pre>
+
+<div class="note">
+<strong>核心洞察</strong>：两套方案共享 6 个核心模块（蓝色部分），占总代码量的 70%。差异只在最外面的"壳子"——CLI 套 Picocli + JLine（绿色），Server 套 Spring Boot + WebSocket（橙色）。这意味着<strong>先做 CLI 版核心，再切 Server 壳的成本极低</strong>。
+</div>
+
+<h3>1.4 工作量与成本对比</h3>
+<table>
+<tr><th>模块</th><th>CLI 版行数</th><th>CLI 天数</th><th>Server 版行数</th><th>Server 天数</th><th>说明</th></tr>
+<tr><td>jclaude-common</td><td>500</td><td>2</td><td>800</td><td>2</td><td>共用</td></tr>
+<tr><td>jclaude-api</td><td>2,200</td><td>4</td><td>2,800</td><td>4</td><td>共用，Server 版多 Reactor 适配</td></tr>
+<tr><td>jclaude-core</td><td>4,500</td><td>10</td><td>4,500</td><td>10</td><td><strong>完全相同</strong></td></tr>
+<tr><td>jclaude-tool</td><td>5,500</td><td>12</td><td>5,500</td><td>12</td><td><strong>完全相同</strong></td></tr>
+<tr><td>jclaude-mcp</td><td>2,800</td><td>7</td><td>2,800</td><td>7</td><td><strong>完全相同</strong></td></tr>
+<tr><td>jclaude-agent</td><td>2,200</td><td>7</td><td>2,200</td><td>7</td><td><strong>完全相同</strong></td></tr>
+<tr><td>jclaude-memory</td><td>1,800</td><td>4</td><td>2,500</td><td>4</td><td>CLI 用文件，Server 用 DB</td></tr>
+<tr><td style="color:#7ee787">jclaude-cli + tui</td><td>4,500</td><td>10</td><td>—</td><td>—</td><td>CLI 独有</td></tr>
+<tr><td style="color:#f78166">jclaude-server</td><td>—</td><td>—</td><td>5,000</td><td>10</td><td>Server 独有</td></tr>
+<tr><td style="color:#f78166">jclaude-admin</td><td>—</td><td>—</td><td>2,500</td><td>5</td><td>Server 独有</td></tr>
+<tr><td style="color:#f78166">数据库 + Docker</td><td>—</td><td>—</td><td>800</td><td>4</td><td>Server 独有</td></tr>
+<tr><td><strong>总计</strong></td><td><strong>~24,000</strong></td><td><strong>~56 天</strong></td><td><strong>~29,000</strong></td><td><strong>~65 天</strong></td><td></td></tr>
+</table>
+
+<div class="note">
+<strong>关键数字</strong>：共享核心占 ~17,500 行 / ~42 天。CLI 独有只有 ~6,500 行 / ~14 天。Server 独有 ~11,500 行 / ~23 天。也就是说，做完 CLI 版后切 Server，<strong>增量成本只有 ~23 天</strong>，而不是从零开始的 65 天。
+</div>
+
+<h3>1.5 运行架构对比</h3>
+
+<h4>CLI 版运行架构</h4>
+<pre><code>┌─────────────────────────────────────────────────┐
+│  用户终端                                        │
+│  ┌──────────┐    ┌──────────────────────────┐   │
+│  │ JLine    │───→│ AgentLoop（主线程）        │   │
+│  │ readline │    │  ├── LlmClient（HTTP SSE）│   │
+│  │          │←───│  ├── Tools（虚拟线程池）   │   │
+│  │ 流式输出  │    │  ├── ContextManager       │   │
+│  └──────────┘    │  └── PermissionPrompt     │   │
+│                  │       ↕ 终端 y/n           │   │
+│                  └──────────────────────────┘   │
+│  持久化：~/.jclaude/sessions/*.jsonl             │
+│          ~/.jclaude/memory/MEMORY.md             │
+└─────────────────────────────────────────────────┘</code></pre>
+
+<h4>Server 版运行架构</h4>
+<pre><code>┌─────────────────────────────────────────────────────────────────┐
+│  前端（Web/App/第三方）         JClaude Server (Spring Boot)     │
+│  ┌──────────┐                 ┌───────────────────────────────┐ │
+│  │ REST API │────POST────────→│ SessionManager                │ │
+│  │          │←───JSON────────│   ├── Session 1 (虚拟线程)     │ │
+│  │ WebSocket│←───Stream──────│   │    ├── AgentLoop           │ │
+│  │          │────Approve────→│   │    ├── Tools               │ │
+│  │          │                │   │    ├── ContextManager      │ │
+│  └──────────┘                │   │    └── PermissionQueue     │ │
+│                              │   │         ↕ WebSocket 审批   │ │
+│                              │   ├── Session 2 (虚拟线程)     │ │
+│                              │   ├── Session 3 ...            │ │
+│                              │   └── (万级并发)               │ │
+│                              └───────────────────────────────┘ │
+│  ┌──────────┐  ┌───────┐                                       │
+│  │PostgreSQL│  │ Redis │  持久化 + 缓存 + 限流                  │
+│  └──────────┘  └───────┘                                       │
+└─────────────────────────────────────────────────────────────────┘</code></pre>
+
+<!-- ==================== 分阶段策略 ==================== -->
+<h2>二、推荐策略：先 CLI 再 Server</h2>
+
+<h3>2.1 分阶段路径</h3>
+<pre class="mermaid">
+flowchart TB
+    subgraph P1["Phase 1: CLI 版 M1（25 天）"]
+        P1A["jclaude-api\n双协议客户端"] --> P1B["jclaude-core\nAgentLoop 骨架"]
+        P1B --> P1C["jclaude-tool\nBash + Read + Write"]
+        P1C --> P1D["jclaude-cli\n最简终端交互"]
+        P1D --> P1E["验证：终端对话\n+ 工具执行可用"]
+    end
+    subgraph P2["Phase 2: CLI 版完善（+31 天）"]
+        P2A["M2: Edit/Glob/Grep\n+ 持久化 + 记忆"]
+        P2B["M3: 四层上下文压缩\n+ AgentLoop 7 条路径"]
+        P2C["M4: MCP 集成"]
+        P2D["M5: 多 Agent"]
+        P2A --> P2B --> P2C --> P2D
+    end
+    subgraph DECISION["决策点"]
+        DEC{"自己够用了？"}
+    end
+    subgraph P3["Phase 3: 切 Server 壳（+23 天）"]
+        P3A["替换 CLI → Spring Boot"]
+        P3B["JSONL → PostgreSQL"]
+        P3C["终端审批 → WebSocket 审批"]
+        P3D["+ 认证 + 限流 + 监控"]
+        P3E["+ 管理后台 + Docker"]
+        P3A --> P3B --> P3C --> P3D --> P3E
+    end
+    P1 --> P2
+    P2 --> DECISION
+    DECISION -->|"是"| DONE["CLI 版完成\n~56 天"]
+    DECISION -->|"要给团队用"| P3
+    P3 --> DONE2["Server 版完成\n~79 天"]
+    style P1 fill:#0d1117,stroke:#58a6ff,color:#58a6ff
+    style P2 fill:#0d1117,stroke:#7ee787,color:#7ee787
+    style DECISION fill:#3b2e1a,stroke:#f78166,color:#e6edf3
+    style P3 fill:#0d1117,stroke:#f78166,color:#f78166
+</pre>
+
+<h3>2.2 Phase 1 详细计划（核心引擎，25 天）</h3>
+<p>这是两套方案共享的基础，做完后 CLI 和 Server 都能复用。</p>
+
+<table>
+<tr><th>周</th><th>任务</th><th>交付物</th><th>验证方式</th></tr>
+<tr><td><strong>第 1 周</strong></td><td>jclaude-common + jclaude-api<br>数据模型 Record 定义<br>AnthropicClient 实现<br>OpenAiCompatibleClient 实现<br>SSE 流式解析器</td><td>双协议客户端可调通</td><td>单元测试：调 Ollama 列出模型<br>集成测试：流式问答</td></tr>
+<tr><td><strong>第 2-3 周</strong></td><td>jclaude-core<br>AgentLoop（NEXT_TURN + END_TURN）<br>SystemPromptBuilder<br>MessageNormalizer<br>TokenEstimator</td><td>Agent 循环骨架可运行</td><td>单元测试：状态转移正确<br>集成测试：无工具的纯对话</td></tr>
+<tr><td><strong>第 3-4 周</strong></td><td>jclaude-tool<br>Tool SPI 接口<br>BashTool + ReadTool + WriteTool<br>ToolOrchestrator（并发分区）<br>StreamingToolExecutor 骨架<br>简单权限（y/n 提示）</td><td>3 个基础工具可用</td><td>集成测试："列出目录文件"<br>→ Bash(ls) 被调用 → 结果返回</td></tr>
+<tr><td><strong>第 4 周</strong></td><td>jclaude-cli + 最简 TUI<br>Picocli 主命令<br>JLine readline 输入<br>流式 Markdown 输出</td><td><strong>M1 可运行！</strong></td><td>终端启动 → 对话 → 工具执行 → 多轮循环</td></tr>
+</table>
+
+<h3>2.3 Phase 2 详细计划（CLI 完善，31 天）</h3>
+
+<table>
+<tr><th>阶段</th><th>任务</th><th>天数</th><th>交付物</th></tr>
+<tr><td><strong>M2</strong></td><td>EditTool（old_string 查找 + 补丁 + readFileState 防并发）<br>GlobTool（PathMatcher）+ GrepTool（正则 + 虚拟线程并行）<br>JSONL 会话持久化 + /resume 恢复<br>MEMORY.md 索引 + CLAUDE.md 加载<br>权限系统：8 级优先级规则 + 5 阶段检查 + 沙箱</td><td>12</td><td>代码编辑、会话恢复、记忆、权限</td></tr>
+<tr><td><strong>M3</strong></td><td>四层上下文压缩：Snip → Microcompact → Collapse → Autocompact<br>AgentLoop 补充剩余 5 条 continue 路径<br>transition 防护机制（防无限循环）</td><td>7</td><td>200+ 轮长对话稳定运行</td></tr>
+<tr><td><strong>M4</strong></td><td>MCP StdioTransport + SseTransport<br>工具发现与合并（内置优先，按名去重）<br>WebFetch + WebSearch 工具</td><td>7</td><td>连接 Playwright 等外部 MCP 工具</td></tr>
+<tr><td><strong>M5</strong></td><td>LocalAgent + InProcessTeammate + AgentCoordinator<br>Agent Tool（spawn 子 Agent）<br>独立 sidechain 管理</td><td>5</td><td>多 Agent 协作</td></tr>
+</table>
+
+<h3>2.4 Phase 3 详细计划（切 Server 壳，23 天）</h3>
+
+<p>前提：Phase 1-2 的核心模块（api/core/tool/mcp/agent）已完成，这里只是替换外层。</p>
+
+<table>
+<tr><th>任务</th><th>天数</th><th>改什么</th><th>不改什么</th></tr>
+<tr><td><strong>Spring Boot 搭建</strong><br>REST Controller + WebSocket Handler</td><td>4</td><td>新增 jclaude-server 模块<br>SessionManager + WorkspaceManager<br>WebSocket 流式推送</td><td>AgentLoop 不改<br>Tool SPI 不改</td></tr>
+<tr><td><strong>WebSocket 权限审批</strong><br>替换终端 y/n 为异步审批</td><td>3</td><td>PermissionManager 增加<br>CompletableFuture 异步等待<br>前端审批协议定义</td><td>权限规则逻辑不改<br>沙箱不改</td></tr>
+<tr><td><strong>JSONL → PostgreSQL</strong><br>消息、会话、记忆迁移到 DB</td><td>4</td><td>jclaude-memory 增加 DB 实现<br>MyBatis-Plus CRUD<br>Flyway 建表迁移</td><td>MemoryManager 接口不改<br>语义召回逻辑不改</td></tr>
+<tr><td><strong>认证 + 限流 + 计费</strong></td><td>4</td><td>Spring Security + JWT<br>Redis 限流计数器<br>token_usage 记录表</td><td>核心引擎不改</td></tr>
+<tr><td><strong>监控 + 管理后台</strong></td><td>5</td><td>Prometheus 指标导出<br>管理后台 API（用户/会话/费用）</td><td>核心引擎不改</td></tr>
+<tr><td><strong>Docker 部署</strong></td><td>3</td><td>Dockerfile + docker-compose<br>（含 PostgreSQL + Redis）<br>application.yml 配置</td><td>核心引擎不改</td></tr>
+</table>
+
+<div class="note">
+<strong>Phase 3 的核心原则</strong>：只改"壳子"，不改"引擎"。AgentLoop、Tool SPI、ContextWindowManager、MCP Client 这些核心模块在 Phase 1-2 中已经验证过，Phase 3 不碰它们。新增的代码全部在 jclaude-server 和 jclaude-admin 模块中。<br><br>
+<strong>接口适配层</strong>：唯一需要适配的是 jclaude-memory（从文件切到 DB）和 PermissionManager（从终端提示切到 WebSocket 异步审批）。这两处通过接口抽象隔离——定义 <code>SessionStore</code> 接口和 <code>PermissionPrompter</code> 接口，CLI 版实现文件版本，Server 版实现 DB/WebSocket 版本。
+</div>
+
+<!-- ==================== 共享模块设计 ==================== -->
+<h2>三、共享模块的接口抽象设计</h2>
+
+<p>为了让核心模块同时支持 CLI 和 Server，需要在几个关键点做接口抽象：</p>
+
+<h3>3.1 会话存储接口</h3>
+<pre><code>public interface SessionStore {
+    void saveMessage(String sessionId, Message message);
+    List&lt;Message&gt; loadMessages(String sessionId);
+    List&lt;SessionSummary&gt; listSessions(String userId);
+    void deleteSession(String sessionId);
+}
+
+// CLI 版实现
+public class JsonlSessionStore implements SessionStore {
+    // ~/.jclaude/sessions/{sessionId}.jsonl
+}
+
+// Server 版实现
+public class DatabaseSessionStore implements SessionStore {
+    // PostgreSQL messages 表
+}</code></pre>
+
+<h3>3.2 权限交互接口</h3>
+<pre><code>public interface PermissionPrompter {
+    /** 请求用户审批，返回 true=允许, false=拒绝 */
+    CompletableFuture&lt;Boolean&gt; requestApproval(PermissionRequest request);
+}
+
+// CLI 版实现
+public class TerminalPermissionPrompter implements PermissionPrompter {
+    // JLine 终端弹出 "[y/n]?" 提示，阻塞等待
+}
+
+// Server 版实现
+public class WebSocketPermissionPrompter implements PermissionPrompter {
+    // WebSocket 推送 permission_request → 等待前端回传 permission_response
+    // CompletableFuture + 超时兜底（默认 60 秒无响应则拒绝）
+}</code></pre>
+
+<h3>3.3 记忆存储接口</h3>
+<pre><code>public interface MemoryStore {
+    List&lt;MemoryFile&gt; loadIndex(String projectId);
+    MemoryFile loadMemory(String projectId, String filename);
+    void saveMemory(String projectId, MemoryFile memory);
+    List&lt;MemoryFile&gt; searchMemories(String projectId, String query);
+}
+
+// CLI 版：MEMORY.md + .md 文件
+// Server 版：PostgreSQL memories 表</code></pre>
+
+<h3>3.4 输出接口</h3>
+<pre><code>public interface AgentEventSink {
+    /** Agent 循环产生的事件推送给消费端 */
+    void emit(AgentEvent event);
+}
+
+// CLI 版
+public class TerminalEventSink implements AgentEventSink {
+    // 直接打印到终端（Markdown 渲染 + ANSI 着色）
+}
+
+// Server 版
+public class WebSocketEventSink implements AgentEventSink {
+    // 序列化为 JSON 通过 WebSocket 推送
+}</code></pre>
+
+<div class="note">
+<strong>4 个抽象接口</strong>就够了：SessionStore、PermissionPrompter、MemoryStore、AgentEventSink。核心引擎（AgentLoop、Tools、ContextManager）只依赖这 4 个接口，不依赖具体实现。CLI 和 Server 各自提供实现，通过构造函数注入（CLI 版手动 new，Server 版 Spring @Bean）。
+</div>
+
+<!-- ==================== 风险对比 ==================== -->
+<h2>四、风险对比</h2>
+
+<table>
+<tr><th>风险</th><th>CLI 版影响</th><th>Server 版影响</th></tr>
+<tr><td>AgentLoop 状态机 bug</td><td>自己重启就好</td><td><strong>影响所有在线用户</strong>——需要更充分的测试</td></tr>
+<tr><td>工具执行的安全漏洞</td><td>只影响自己的文件</td><td><strong>影响服务器安全</strong>——沙箱和隔离必须严格</td></tr>
+<tr><td>上下文压缩失败</td><td>手动 /compact</td><td>需要自动恢复 + 告警</td></tr>
+<tr><td>内存泄漏</td><td>退出进程即释放</td><td><strong>长期运行累积</strong>——需要监控和定期检查</td></tr>
+<tr><td>并发竞争条件</td><td>单用户无并发</td><td><strong>多会话并发</strong>——工具执行、文件操作需要锁</td></tr>
+</table>
+
+<div class="note">
+<strong>这也是"先 CLI 再 Server"的另一个理由</strong>：CLI 版的容错空间大（最差重启），可以在低风险环境下验证核心引擎的正确性。等引擎稳定后再切 Server，只需要关注 Server 层面的并发安全和运维问题。
+</div>
+
+<!-- ==================== 总结 ==================== -->
+<h2>五、决策总结</h2>
+
+<pre class="mermaid">
+flowchart LR
+    START["开始"] --> Q1{"目标？"}
+    Q1 -->|"自己用"| CLI["CLI 版\n56 天\n~24K 行"]
+    Q1 -->|"团队/SaaS"| BOTH["先 CLI 再 Server\n79 天\n~35K 行"]
+    Q1 -->|"直接 Server"| SERVER["Server 版\n65 天\n~29K 行\n（不推荐）"]
+    CLI --> DONE1["本地终端 Agent"]
+    BOTH --> DONE2["生产级 Agent 服务"]
+    SERVER --> WARN["风险：核心引擎未经\nCLI 充分验证"]
+    style CLI fill:#1a3a2a,stroke:#7ee787,color:#e6edf3
+    style BOTH fill:#1f3a5f,stroke:#58a6ff,color:#e6edf3
+    style SERVER fill:#3a1a1a,stroke:#f85149,color:#e6edf3
+    style WARN fill:#3a1a1a,stroke:#f85149,color:#e6edf3
+</pre>
+
+<div class="note">
+<strong>推荐路径：先 CLI 再 Server（79 天）</strong><br><br>
+<ul>
+<li><strong>第 25 天</strong>：CLI 版 M1 可运行——验证核心引擎正确性</li>
+<li><strong>第 56 天</strong>：CLI 版完整可用——所有子系统验证通过</li>
+<li><strong>第 79 天</strong>：Server 版上线——只改壳子不改引擎，风险可控</li>
+</ul>
+比直接做 Server（65 天但风险高）多 14 天，换来的是<strong>核心引擎在低风险环境下充分验证</strong>。
+</div>
+
+<div class="nav-link">
+  <a href="ch22.html">&larr; 上一章：Server 服务端版方案</a>
+  <a href="ch01.html">返回第一章 &rarr;</a>
+</div>
+
+<script type="module">
+import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+mermaid.initialize({startOnLoad:true,theme:'dark',themeVariables:{darkMode:true,background:'#161b22',primaryColor:'#1f3a5f',primaryTextColor:'#e6edf3',primaryBorderColor:'#58a6ff',lineColor:'#58a6ff',secondaryColor:'#3b2e1a',tertiaryColor:'#2a1f3a',fontFamily:'-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,Helvetica,Arial,sans-serif',fontSize:'14px'},flowchart:{curve:'basis',useMaxWidth:true,htmlLabels:true,padding:15}});
+</script>
+</body>
+</html>

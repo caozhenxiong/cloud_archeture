@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>二十一、Java 复刻：CLI 客户端版方案</title><link rel="stylesheet" href="style.css"></head>
+<body>
+
+<h1>二十一、Java 复刻：CLI 客户端版方案（JClaude CLI）</h1>
+<blockquote>单用户本地终端 AI Agent 工具，不依赖 Spring Boot，启动快、依赖少。</blockquote>
+
+<h2>技术栈</h2>
+<table>
+<tr><th>维度</th><th>选型</th><th>理由</th></tr>
+<tr><td>JDK</td><td><strong>21 LTS</strong></td><td>虚拟线程（Loom）天然适合 Agent 并发模型</td></tr>
+<tr><td>构建</td><td><strong>Maven 3.9+</strong></td><td>多模块支持成熟</td></tr>
+<tr><td>CLI</td><td><strong>Picocli 4.7</strong></td><td>零依赖、注解驱动、subcommand 路由</td></tr>
+<tr><td>终端</td><td><strong>JLine 3.26</strong></td><td>readline 能力（历史、补全、高亮）</td></tr>
+<tr><td>HTTP</td><td><strong>java.net.http.HttpClient</strong></td><td>JDK 内置，支持 HTTP/2 + SSE 流式</td></tr>
+<tr><td>JSON</td><td><strong>Jackson 2.17</strong></td><td>流式解析支持大 JSON，生态最广</td></tr>
+<tr><td>YAML</td><td><strong>SnakeYAML 2.x</strong></td><td>解析 MEMORY.md 的 YAML frontmatter</td></tr>
+<tr><td>Diff</td><td><strong>java-diff-utils 4.12</strong></td><td>Edit 工具的补丁生成</td></tr>
+<tr><td>日志</td><td><strong>SLF4J 2 + Logback</strong></td><td>标准组合</td></tr>
+<tr><td>测试</td><td><strong>JUnit 5 + Mockito 5</strong></td><td>标准组合</td></tr>
+</table>
+<p><strong>不选 Spring Boot</strong>——CLI 工具不需要 IoC 容器，启动速度是关键。</p>
+
+<h2>Maven 多模块结构</h2>
+<pre><code>jclaude/
+├── pom.xml                    # 父 POM（依赖管理、插件统一）
+├── jclaude-common/            # 公共工具类、异常定义、事件定义
+├── jclaude-api/               # 模块 1: LLM API 协议层
+│   └── model/                 #   Anthropic + OpenAI 数据模型（Record）
+│   └── client/                #   LlmClient 接口 + AnthropicClient + OpenAiCompatibleClient
+│   └── streaming/             #   SSE 流式事件定义与解析器
+├── jclaude-core/              # 模块 2: 核心引擎
+│   └── engine/                #   QueryEngine, AgentLoop 状态机
+│   └── context/               #   四层上下文压缩（Snip/Micro/Collapse/Auto）
+│   └── prompt/                #   系统提示构建（SystemPromptBuilder）
+│   └── message/               #   消息规范化（MessageNormalizer）
+│   └── state/                 #   运行时状态管理
+├── jclaude-tool/              # 模块 3: 工具系统
+│   └── spi/                   #   Tool SPI 接口定义
+│   └── builtin/               #   12+ 内置工具实现
+│   └── orchestration/         #   工具编排（并发分区）
+│   └── executor/              #   流式工具执行器（StreamingToolExecutor）
+│   └── permission/            #   权限系统（6 模式 + 8 级规则 + 5 阶段检查）
+│   └── sandbox/               #   沙箱（文件/网络隔离）
+├── jclaude-mcp/               # 模块 4: MCP 协议
+│   └── transport/             #   stdio/sse/http/ws 四种传输
+│   └── client/                #   MCP 客户端 + 工具发现与合并
+│   └── auth/                  #   OAuth / XAA 认证
+├── jclaude-agent/             # 模块 5: 多 Agent 系统
+│   └── type/                  #   4 种 Agent 类型
+│   └── coordinator/           #   Coordinator 编排模式
+│   └── sidechain/             #   独立 sidechain 管理
+├── jclaude-memory/            # 模块 6: 持久化与记忆
+│   └── persistence/           #   JSONL 会话存储
+│   └── memory/                #   MEMORY.md 索引 + YAML frontmatter 解析
+│   └── recall/                #   语义召回（sideQuery）
+│   └── claudemd/              #   CLAUDE.md 解析与加载
+├── jclaude-tui/               # 模块 7: 终端 UI
+│   └── component/             #   UI 组件（输入区、输出区、状态栏、审批提示）
+│   └── render/                #   Markdown 渲染 + 语法高亮 + ANSI 着色
+│   └── input/                 #   多行输入 + 补全 + 历史
+├── jclaude-cli/               # 模块 8: CLI 入口（最终打包）
+│   └── JClaudeCommand.java    #   Picocli 主命令
+│   └── Initializer.java       #   一次性初始化
+│   └── Main.java              #   入口 main()
+└── jclaude-sdk/               # 模块 9: 无头 SDK（可选）</code></pre>
+
+<h2>核心接口设计</h2>
+
+<h3>API 客户端（双协议）</h3>
+<pre><code>public sealed interface LlmClient permits AnthropicClient, OpenAiCompatibleClient {
+    StreamingResponse streamChat(ChatRequest request);
+    ChatResponse chat(ChatRequest request);
+    List&lt;ModelInfo&gt; listModels();
+}</code></pre>
+
+<h3>Agent 循环状态机</h3>
+<pre><code>public final class AgentLoop {
+    // 7 种 continue 路径
+    enum ContinueReason {
+        NEXT_TURN, MAX_OUTPUT_TOKENS_ESCALATE, MAX_OUTPUT_TOKENS_RECOVERY,
+        REACTIVE_COMPACT_RETRY, COLLAPSE_DRAIN_RETRY,
+        STOP_HOOK_BLOCKING, TOKEN_BUDGET_CONTINUATION
+    }
+    // 10 种终止条件
+    enum StopReason {
+        END_TURN, MAX_TURNS, USER_INTERRUPT, CONTEXT_EXHAUSTED,
+        ERROR, PERMISSION_DENIED, BUDGET_EXCEEDED, API_ERROR,
+        STOP_HOOK_REJECT, STOP_HOOK_PREVENTED
+    }
+}</code></pre>
+
+<h3>工具 SPI</h3>
+<pre><code>public interface Tool {
+    String name();
+    String prompt();
+    JsonNode inputSchema();
+    ToolResult call(ToolInput input, ToolContext context);
+    default boolean isConcurrencySafe() { return false; }
+    default boolean isReadOnly() { return false; }
+    default Optional&lt;PermissionRequest&gt; checkPermissions(ToolInput input, ToolContext ctx) {
+        return Optional.empty();
+    }
+}</code></pre>
+
+<h2>实现顺序（5 个 Milestone）</h2>
+
+<h3>M1: 最小可用（~25 天）</h3>
+<ol>
+<li><strong>jclaude-api</strong>（3-4天）：数据模型 Record + AnthropicClient + OpenAiCompatibleClient + SSE 解析器</li>
+<li><strong>jclaude-core</strong>（8-10天）：AgentLoop（先实现 NEXT_TURN + END_TURN）+ SystemPromptBuilder + MessageNormalizer</li>
+<li><strong>jclaude-tool</strong>（6-8天）：Tool SPI + BashTool + ReadTool + WriteTool + 简单权限（y/n 提示）</li>
+<li><strong>jclaude-cli</strong>（2-3天）：Picocli 主命令 + 最简 readline 交互</li>
+<li><strong>jclaude-tui</strong>（3-4天）：单行输入 + 流式 Markdown 输出</li>
+</ol>
+<p><strong>交付物</strong>：终端对话 + Bash/Read/Write 工具可用</p>
+
+<h3>M2: 持久化 + 完善工具（+10 天）</h3>
+<ol>
+<li><strong>jclaude-tool 扩展</strong>：EditTool（diff-based）+ GlobTool + GrepTool</li>
+<li><strong>jclaude-memory</strong>：JSONL 会话存储 + MEMORY.md 索引加载 + CLAUDE.md 解析</li>
+<li><strong>权限系统完善</strong>：8 级优先级规则 + 5 阶段检查 + 沙箱</li>
+</ol>
+<p><strong>交付物</strong>：代码编辑、会话保存/恢复、记忆</p>
+
+<h3>M3: 长对话支持（+7 天）</h3>
+<ol>
+<li>四层上下文压缩：Snip → Microcompact → Context Collapse → Autocompact</li>
+<li>AgentLoop 补充剩余 5 条 continue 路径 + transition 防护机制</li>
+</ol>
+<p><strong>交付物</strong>：长对话不再爆上下文窗口</p>
+
+<h3>M4: MCP 集成（+7 天）</h3>
+<ol>
+<li>StdioTransport（优先）+ SseTransport + 工具发现与合并</li>
+<li>MCP OAuth PKCE 认证</li>
+<li>WebFetch/WebSearch 工具</li>
+</ol>
+<p><strong>交付物</strong>：连接 Playwright 等外部 MCP 工具</p>
+
+<h3>M5: 多 Agent + 打磨（+10 天）</h3>
+<ol>
+<li>LocalAgent + InProcessTeammate + AgentCoordinator</li>
+<li>Agent Tool（spawn 子 Agent）</li>
+<li>jclaude-sdk 无头模式封装</li>
+<li>TUI 美化：语法高亮、进度条、工具审批对话框</li>
+</ol>
+<p><strong>交付物</strong>：完整功能，支持多 Agent 协作</p>
+
+<h2>工作量估算</h2>
+<table>
+<tr><th>模块</th><th>行数</th><th>天数</th></tr>
+<tr><td>jclaude-common</td><td>500</td><td>2</td></tr>
+<tr><td>jclaude-api</td><td>2,000-2,500</td><td>3-4</td></tr>
+<tr><td>jclaude-core</td><td>4,000-5,000</td><td>8-10</td></tr>
+<tr><td>jclaude-tool</td><td>5,000-6,000</td><td>10-14</td></tr>
+<tr><td>jclaude-mcp</td><td>2,500-3,000</td><td>5-7</td></tr>
+<tr><td>jclaude-agent</td><td>2,000-2,500</td><td>5-7</td></tr>
+<tr><td>jclaude-memory</td><td>1,500-2,000</td><td>3-5</td></tr>
+<tr><td>jclaude-tui</td><td>3,000-4,000</td><td>7-10</td></tr>
+<tr><td>jclaude-cli</td><td>800-1,000</td><td>2-3</td></tr>
+<tr><td>jclaude-sdk</td><td>500-800</td><td>1-2</td></tr>
+<tr><td><strong>总计</strong></td><td><strong>~24,000</strong></td><td><strong>~56 天</strong></td></tr>
+</table>
+
+<h2>关键风险与应对</h2>
+<table>
+<tr><th>风险</th><th>难度</th><th>应对</th></tr>
+<tr><td>AgentLoop 状态机复杂度</td><td>极高</td><td>先跑通 NEXT_TURN + END_TURN，逐步添加其他路径</td></tr>
+<tr><td>流式工具执行时序</td><td>高</td><td>Jackson NonBlockingByteBufferJsonParser 增量解析</td></tr>
+<tr><td>四层上下文压缩</td><td>高</td><td>前期用"截断最旧消息"兜底，M3 再完善</td></tr>
+<tr><td>Edit 工具 old_string 匹配</td><td>中高</td><td>java-diff-utils + 文件 hash 乐观锁</td></tr>
+<tr><td>双 API 协议差异</td><td>中</td><td>统一数据模型，各 Client 内部做格式转换</td></tr>
+<tr><td>TUI 渲染质量</td><td>中</td><td>初期 readline 模式，后期 JLine 美化</td></tr>
+</table>
+
+<h2>验证方案</h2>
+<ul>
+<li><strong>M1</strong>：终端启动 → 输入"帮我列出当前目录文件" → Bash(ls) → 返回结果 → 继续对话</li>
+<li><strong>M2</strong>：编辑文件 → 退出 → <code>/resume</code> 恢复会话 → 记忆可召回</li>
+<li><strong>M3</strong>：连续对话 200+ 轮 → 四层压缩触发 → 不出现 PTL 错误</li>
+<li><strong>M4</strong>：配置 Playwright MCP → Agent 自动打开浏览器测试网页</li>
+<li><strong>M5</strong>：Planner/Generator/Evaluator 三 Agent → 自动开发小应用</li>
+</ul>
+<pre><code># 双 API 验证
+# Anthropic
+ANTHROPIC_API_KEY=xxx jclaude
+
+# Ollama 本地模型
+JCLAUDE_PROVIDER=openai \
+JCLAUDE_BASE_URL=http://localhost:11434/v1 \
+JCLAUDE_MODEL=qwen3-coder:30b \
+jclaude</code></pre>
+
+<div class="nav-link">
+  <a href="ch20.html">&larr; 上一章：长时运行 Harness 设计</a>
+  <a href="ch22.html">下一章：Server 服务端版方案 &rarr;</a>
+</div>
+</body>
+</html>
